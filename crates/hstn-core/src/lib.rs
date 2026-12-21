@@ -476,11 +476,30 @@ mod tests {
             AdmissionDecision::Admit
         );
         let low_ram_swap_budget = Budget {
-            available_bytes: 2 << 30,
+            available_bytes: 1 << 30,
             ..idle_swap_budget
         };
         assert_eq!(
             evaluate_admission(&low_ram_swap_budget, &active, &req),
+            AdmissionDecision::Wait(WaitReason::PressureSqueeze)
+        );
+        let warn_budget = Budget {
+            pressure: MemoryPressure::Warn,
+            available_bytes: 3 << 30,
+            swap_used_bytes: 0,
+            ..idle_swap_budget
+        };
+        assert_eq!(warn_budget.admission_cpu_slots(), 5);
+        assert_eq!(
+            evaluate_admission(&warn_budget, &active, &req),
+            AdmissionDecision::Admit
+        );
+        let critical_budget = Budget {
+            pressure: MemoryPressure::Critical,
+            ..warn_budget
+        };
+        assert_eq!(
+            evaluate_admission(&critical_budget, &active, &req),
             AdmissionDecision::Wait(WaitReason::PressureSqueeze)
         );
     }

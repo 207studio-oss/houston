@@ -8,7 +8,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::SystemTime;
 
 use hstn_core::{CanonicalHasher, Digest};
-use hstn_runtime::{CasStore, DigestCache, hash_file_streaming, hash_tree};
+use hstn_runtime::{CasStore, DigestCache, RemoteCas, hash_file_streaming, hash_tree};
 use hstn_sys::{
     FileLock, host_profile, install_new_inode_atomic, is_executable_file, path_to_os_bytes,
     unique_staging_path, write_atomic,
@@ -480,8 +480,29 @@ impl BuildScriptRun {
             .as_array()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing out"))?;
 
+        struct PlannedBsOut {
+            dest: PathBuf,
+            blob: Digest,
+            executable: bool,
+        }
+        let mut planned: Vec<PlannedBsOut> = Vec::with_capacity(out_items.len());
         for item in out_items {
-            let rel = item["rel"].as_str().unwrap_or_default();
+            let rel = item["rel"]
+                .as_str()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing out rel"))?;
+            if rel.is_empty()
+                || rel.contains('\0')
+                || rel.starts_with('/')
+                || rel.starts_with('\\')
+                || Path::new(rel)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unsafe build-script output path",
+                ));
+            }
             let blob_hex = item["blob"].as_str().unwrap_or_default();
             let blob = Digest::from_hex(blob_hex)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -490,7 +511,14 @@ impl BuildScriptRun {
             }
             let executable = item["executable"].as_bool().unwrap_or(false);
             let dest = self.out_dir.join(rel);
-            install_new_inode_atomic(&store.blob_path(&blob), &dest, executable)?;
+            planned.push(PlannedBsOut {
+                dest,
+                blob,
+                executable,
+            });
+        }
+        for out in planned {
+            install_new_inode_atomic(&store.blob_path(&out.blob), &out.dest, out.executable)?;
         }
 
         let stdout = self
@@ -511,7 +539,7 @@ impl BuildScriptRun {
         started: SystemTime,
         stdout: &str,
         stderr: &str,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<(Vec<u8>, Vec<Digest>)>> {
         let mut files = Vec::new();
         let mut env = Vec::new();
         for line in stdout.lines() {
@@ -544,12 +572,14 @@ impl BuildScriptRun {
             walk_files(&self.out_dir, false, &mut produced)?;
         }
         let mut out_items = Vec::with_capacity(produced.len());
+        let mut required_blobs: Vec<Digest> = Vec::with_capacity(produced.len() + 1);
         let mut baked: BTreeSet<&'static str> = BTreeSet::new();
         for p in produced {
             let (blob, tokens) = store.put_file_and_scan(&p, &self.roots.baked_needles)?;
             for tok in tokens {
                 baked.insert(tok);
             }
+            required_blobs.push(blob);
             let executable = is_executable_file(&p);
             let rel = p.strip_prefix(&self.out_dir).map_err(io::Error::other)?;
             let rel_str = rel
@@ -570,11 +600,13 @@ impl BuildScriptRun {
         let result_bytes = serde_json::to_vec(&result_doc)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let result_digest = store.put_bytes(&result_bytes)?;
+        required_blobs.push(result_digest);
 
         let pinned: Vec<Value> = baked
             .into_iter()
             .filter_map(|tok| self.roots.root_for(tok).map(|r| json!([tok, r])))
             .collect();
+        let is_portable = pinned.is_empty();
         let entry = json!({
             "files": files,
             "env": env,
@@ -586,7 +618,12 @@ impl BuildScriptRun {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let entry_id = Digest::hash_bytes(&entry_bytes).to_hex();
         let entry_path = bs_key_dir(store, key).join(format!("{entry_id}.json"));
-        write_atomic(&entry_path, &entry_bytes)
+        write_atomic(&entry_path, &entry_bytes)?;
+        if is_portable {
+            Ok(Some((entry_bytes, required_blobs)))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -634,6 +671,64 @@ fn try_replay_bs(run: &BuildScriptRun, store: &CasStore, key: &str) -> bool {
             && let Some(res_hex) = entry["result"].as_str()
             && run.replay(store, res_hex).is_ok()
         {
+            return true;
+        }
+    }
+    false
+}
+
+fn try_remote_replay_bs(
+    run: &BuildScriptRun,
+    store: &CasStore,
+    remote: &RemoteCas,
+    key: &str,
+) -> bool {
+    let Ok(_gc) = store.shared_gc_lease() else {
+        return false;
+    };
+    for (entry_digest, entry_bytes) in remote.pull_script_candidates(key) {
+        let Ok(entry) = serde_json::from_slice::<Value>(&entry_bytes) else {
+            continue;
+        };
+        if !run.matches(&entry) {
+            continue;
+        }
+        let Some(res_hex) = entry["result"].as_str() else {
+            continue;
+        };
+        let Ok(res_digest) = Digest::from_hex(res_hex) else {
+            continue;
+        };
+        if !remote.fetch_blobs_into_store(store, &[res_digest]) {
+            continue;
+        }
+        let Ok(res_raw) = store.read_blob(&res_digest) else {
+            continue;
+        };
+        let Ok(res_doc) = serde_json::from_slice::<Value>(&res_raw) else {
+            continue;
+        };
+        let Some(out_items) = res_doc["out"].as_array() else {
+            continue;
+        };
+        let mut out_digests = Vec::with_capacity(out_items.len());
+        let mut valid_digests = true;
+        for item in out_items {
+            if let Some(hex) = item["blob"].as_str()
+                && let Ok(d) = Digest::from_hex(hex)
+            {
+                out_digests.push(d);
+            } else {
+                valid_digests = false;
+                break;
+            }
+        }
+        if !valid_digests || !remote.fetch_blobs_into_store(store, &out_digests) {
+            continue;
+        }
+        if run.replay(store, res_hex).is_ok() {
+            let entry_path = bs_key_dir(store, key).join(format!("{}.json", entry_digest.to_hex()));
+            let _ = write_atomic(&entry_path, &entry_bytes);
             return true;
         }
     }
@@ -695,8 +790,16 @@ pub fn run_trampoline(argv0: &Path, args: Vec<OsString>, home: PathBuf, bundle: 
         return ExitCode::SUCCESS;
     }
 
-    let _lock = FileLock::acquire_exclusive(&bs_lock_path(&store, &key)).ok();
+    let lock = FileLock::acquire_exclusive(&bs_lock_path(&store, &key)).ok();
     if try_replay_bs(&run, &store, &key) {
+        log_script_event("script-hit", &run.pkg_name);
+        return ExitCode::SUCCESS;
+    }
+
+    let remote = RemoteCas::from_env(&home);
+    if let Some(remote_cas) = remote.as_ref()
+        && try_remote_replay_bs(&run, &store, remote_cas, &key)
+    {
         log_script_event("script-hit", &run.pkg_name);
         return ExitCode::SUCCESS;
     }
@@ -729,12 +832,21 @@ pub fn run_trampoline(argv0: &Path, args: Vec<OsString>, home: PathBuf, bundle: 
         }
     };
     log_script_event("script-miss", &run.pkg_name);
+    let mut push_payload: Option<(Vec<u8>, Vec<Digest>)> = None;
     if status.success()
         && let (Ok(out_s), Ok(err_s)) = (&out, &err)
     {
-        let _ = store
+        push_payload = store
             .shared_gc_lease()
-            .and_then(|_gc| run.ingest(&store, &key, started, out_s, err_s));
+            .and_then(|_gc| run.ingest(&store, &key, started, out_s, err_s))
+            .ok()
+            .flatten();
+    }
+    drop(lock);
+    if let (Some(remote_cas), Some((entry_bytes, required_blobs))) =
+        (remote.as_ref(), push_payload.as_ref())
+    {
+        let _ = remote_cas.push_script_entry(&store, &key, entry_bytes, required_blobs);
     }
     ExitCode::from(status.code().unwrap_or(1) as u8)
 }

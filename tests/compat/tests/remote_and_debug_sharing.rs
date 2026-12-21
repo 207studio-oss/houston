@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use hstn_compat::{CompatHarness, count_events, exe_path};
+use hstn_compat::{CompatHarness, RunEvent, count_events, exe_path};
 
 fn spawn_local_http_cas() -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -57,7 +57,19 @@ fn spawn_local_http_cas() -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
                         }
                     }
                     body.truncate(cl);
-                    if method == "PUT" {
+                    if method == "HEAD" {
+                        if let Some(bytes) = db.lock().unwrap().get(&path) {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bytes.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    } else if method == "PUT" {
                         db.lock().unwrap().insert(path, body);
                         let _ = stream.write_all(
                             b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -142,6 +154,80 @@ fn remote_http_cas_shares_across_isolated_local_homes_and_verifies_offline() {
         "hstn verify must pass offline after remote stops: {}",
         verify.stderr
     );
+}
+
+#[test]
+fn remote_build_script_and_crate_share_across_isolated_homes() {
+    let (url, stop, srv) = spawn_local_http_cas();
+    let files = &[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"rem_bs\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[profile.dev]\ndebug = 0\n",
+        ),
+        (
+            "build.rs",
+            "use std::{env, fs, path::Path};\nfn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    let out = env::var(\"OUT_DIR\").unwrap();\n    fs::write(Path::new(&out).join(\"gen.rs\"), \"pub const MSG: &str = \\\"remote-bs-ok\\\";\\n\").unwrap();\n}\n",
+        ),
+        (
+            "src/main.rs",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\nfn main() { println!(\"{MSG}\"); }\n",
+        ),
+    ];
+
+    let h_a = CompatHarness::new("rem-bs-a");
+    let proj_a = h_a.write_project("wt_a", files);
+    let ta = h_a.root.join("target-a");
+    let ra = h_a.run_cargo_hstn(
+        &proj_a,
+        &ta,
+        &["build"],
+        &[
+            ("HSTN_REMOTE_URL", &url),
+            ("HSTN_REMOTE_WRITE", "1"),
+            ("HSTN_VIRTUAL_WS_ROOT", "/hstn-virtual-ws"),
+        ],
+    );
+    assert!(ra.success, "producer build failed: {}", ra.stderr);
+    assert_eq!(
+        h_a.run_exe(&exe_path(&ta, "debug", "rem_bs"), &[]).stdout,
+        "remote-bs-ok\n"
+    );
+    let log_a = h_a.read_run_log();
+    assert!(
+        log_a.contains(&RunEvent::ScriptMiss("rem_bs".into())),
+        "expected script-miss in A: {log_a:?}"
+    );
+
+    let h_b = CompatHarness::new("rem-bs-b");
+    let proj_b = h_b.write_project("wt_b_longer", files);
+    let tb = h_b.root.join("target-b");
+    let rb = h_b.run_cargo_hstn(
+        &proj_b,
+        &tb,
+        &["build"],
+        &[
+            ("HSTN_REMOTE_URL", &url),
+            ("HSTN_VIRTUAL_WS_ROOT", "/hstn-virtual-ws"),
+        ],
+    );
+    assert!(rb.success, "consumer build failed: {}", rb.stderr);
+    assert_eq!(
+        h_b.run_exe(&exe_path(&tb, "debug", "rem_bs"), &[]).stdout,
+        "remote-bs-ok\n"
+    );
+    let log_b = h_b.read_run_log();
+    assert!(
+        log_b.contains(&RunEvent::ScriptHit("rem_bs".into())),
+        "fresh local HSTN_HOME must hit remote build.rs cache: {log_b:?}"
+    );
+    assert_eq!(
+        count_events(&log_b, "rem_bs"),
+        (1, 0, 0),
+        "fresh local HSTN_HOME must hit remote crate cache: {log_b:?}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
 }
 
 #[test]

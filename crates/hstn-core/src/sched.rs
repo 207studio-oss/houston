@@ -61,9 +61,28 @@ impl Budget {
     }
 
     pub fn is_squeezed(&self) -> bool {
-        self.pressure != MemoryPressure::Normal
+        self.pressure == MemoryPressure::Critical
+            || self.available_bytes <= self.headroom_bytes / 2
             || (self.swap_used_bytes > self.swap_ceiling_bytes
-                && self.available_bytes < self.headroom_bytes.saturating_mul(2))
+                && self.available_bytes < self.headroom_bytes)
+    }
+
+    pub fn admission_cpu_slots(&self) -> usize {
+        let slots = self.cpu_slots.max(1);
+        if self.is_squeezed() {
+            return 1;
+        }
+        match self.pressure {
+            MemoryPressure::Normal => slots,
+            MemoryPressure::Warn => {
+                if self.available_bytes < self.headroom_bytes.saturating_mul(2) {
+                    (slots / 2).max(2).min(slots)
+                } else {
+                    (slots.saturating_mul(3) / 4).max(2).min(slots)
+                }
+            }
+            MemoryPressure::Critical => 1,
+        }
     }
 }
 
@@ -107,7 +126,7 @@ pub fn evaluate_admission(
     if budget.is_squeezed() {
         return AdmissionDecision::Wait(WaitReason::PressureSqueeze);
     }
-    let cpu_slots = budget.cpu_slots.max(1);
+    let cpu_slots = budget.admission_cpu_slots();
     let active_threads: usize = active.iter().map(|l| l.threads.max(1)).sum();
     let req_threads = req.threads.max(1);
     if active_threads.saturating_add(req_threads) > cpu_slots {

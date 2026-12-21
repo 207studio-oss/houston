@@ -131,25 +131,57 @@ impl LeaseTable {
         poll_interval: Duration,
         timeout: Option<Duration>,
     ) -> io::Result<(LeaseGuard, AdmissionDecision, Duration)> {
+        let (guard, decision, _, elapsed) =
+            self.admit_adaptive(req, budget_fn, poll_interval, timeout)?;
+        Ok((guard, decision, elapsed))
+    }
+
+    pub fn admit_adaptive(
+        &self,
+        req: &AdmissionRequest,
+        budget_fn: impl Fn() -> io::Result<Budget>,
+        poll_interval: Duration,
+        timeout: Option<Duration>,
+    ) -> io::Result<(LeaseGuard, AdmissionDecision, usize, Duration)> {
         let started = Instant::now();
         let mut backoff_ms = 2u64;
         let max_ms = poll_interval.as_millis().max(2) as u64;
+        let mut effective = req.clone();
+        effective.threads = effective.threads.max(1);
         loop {
             let budget = budget_fn()?;
-            match self.try_admit(req, &budget)? {
-                Ok((guard, decision)) => return Ok((guard, decision, started.elapsed())),
+            let cap_threads = budget.admission_cpu_slots().max(1);
+            if effective.threads > cap_threads {
+                effective.threads = cap_threads;
+            }
+            match self.try_admit(&effective, &budget)? {
+                Ok((guard, decision)) => {
+                    return Ok((guard, decision, effective.threads, started.elapsed()));
+                }
                 Err(decision) => {
+                    if decision == AdmissionDecision::Wait(WaitReason::CpuSlotsFull)
+                        && effective.threads > 1
+                    {
+                        effective.threads = (effective.threads / 2).max(1);
+                        continue;
+                    }
                     if timeout.is_some_and(|limit| started.elapsed() >= limit) {
+                        effective.threads = 1;
                         let _coord = FileLock::acquire_exclusive(&self.coord_lock_path())?;
                         let lease = Lease {
-                            unit: req.unit,
-                            package_family: req.package_family.clone(),
-                            phase: req.phase,
-                            bytes: req.predicted_bytes,
-                            threads: req.threads.max(1),
+                            unit: effective.unit,
+                            package_family: effective.package_family.clone(),
+                            phase: effective.phase,
+                            bytes: effective.predicted_bytes,
+                            threads: 1,
                         };
                         let guard = self.create_lease_file(lease)?;
-                        return Ok((guard, AdmissionDecision::AdmitOversizedSolo, started.elapsed()));
+                        return Ok((
+                            guard,
+                            AdmissionDecision::AdmitOversizedSolo,
+                            1,
+                            started.elapsed(),
+                        ));
                     }
                     let wait = match decision {
                         AdmissionDecision::Wait(WaitReason::CpuSlotsFull) => {

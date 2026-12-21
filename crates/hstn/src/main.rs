@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
-use hstn_runtime::{CasStore, RemoteCas, RemoteConfig, RemoteEndpoint, RssStore, live_host_budget};
+use hstn_runtime::{
+    CasServerConfig, CasStore, RemoteCas, RemoteConfig, RemoteEndpoint, RssStore,
+    live_host_budget, serve_cas_blocking,
+};
 use hstn_sys::{host_profile, is_executable_file, memory_snapshot, wait_with_maxrss};
 
 const DEFAULT_CAP_BYTES: u64 = 8 << 30;
@@ -449,9 +452,56 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
     Ok(ExitCode::from(res.status.code().unwrap_or(1) as u8))
 }
 
+fn cmd_serve(home: &Path, args: &[OsString]) -> io::Result<()> {
+    let mut bind = "127.0.0.1:7878".to_string();
+    let mut dir = home.join("remote-server");
+    let mut token = std::env::var("HSTN_SERVE_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty());
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--bind") => {
+                let Some(val) = args.get(i + 1).and_then(|v| v.to_str()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--bind requires HOST:PORT (e.g. 127.0.0.1:7878)",
+                    ));
+                };
+                bind = val.to_string();
+                i += 2;
+            }
+            Some("--dir") => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--dir requires a storage directory path",
+                    ));
+                };
+                dir = PathBuf::from(val);
+                i += 2;
+            }
+            Some("--token") => {
+                let Some(val) = args.get(i + 1).and_then(|v| v.to_str()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--token requires a bearer token string",
+                    ));
+                };
+                token = Some(val.to_string());
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    serve_cas_blocking(CasServerConfig::new(bind, dir).with_token(token))
+}
+
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: hstn <status | du | gc [--cap SIZE] | doctor | verify | cargo [--no-reuse] [--virtual-ws] [--checksum-freshness] [--fast-linker] [--backend=llvm|cranelift] ARGS...>"
+        "usage: hstn <status | du | gc [--cap SIZE] | doctor | verify | serve [--bind HOST:PORT] [--dir DIR] [--token TOK] | cargo [--no-reuse] [--virtual-ws] [--checksum-freshness] [--fast-linker] [--backend=llvm|cranelift] ARGS...>"
     );
     ExitCode::from(2)
 }
@@ -469,6 +519,7 @@ fn main() -> ExitCode {
         "gc" => cmd_gc(&home, rest).map(|()| ExitCode::SUCCESS),
         "doctor" => cmd_doctor(&home).map(|()| ExitCode::SUCCESS),
         "verify" => cmd_verify(&home),
+        "serve" => cmd_serve(&home, rest).map(|()| ExitCode::SUCCESS),
         "cargo" => cmd_cargo(&home, rest),
         _ => return usage(),
     };

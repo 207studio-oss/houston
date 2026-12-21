@@ -729,29 +729,30 @@ fn build_script_exe_path(job: &ParsedJob) -> PathBuf {
 }
 
 fn choose_tail_threads(job: &ParsedJob, table: Option<&LeaseTable>) -> usize {
-    if job.has_explicit_threads
-        || !job.is_workspace_crate
-        || job.is_build_script
-        || job.emit_class == EmitClass::CheckMetadata
-    {
+    if job.has_explicit_threads || !job.is_workspace_crate || job.is_build_script {
         return 1;
     }
     if let Ok(raw) = std::env::var("HSTN_TAIL_THREADS")
         && let Ok(parsed) = raw.trim().parse::<usize>()
     {
-        return parsed.clamp(1, 8);
+        return parsed.clamp(1, 16);
     }
     let Ok(budget) = live_host_budget() else {
         return 1;
     };
-    if budget.cpu_slots < 4 || budget.is_squeezed() {
+    let effective_slots = budget.admission_cpu_slots();
+    if effective_slots < 4 || budget.is_squeezed() {
         return 1;
     }
     let active_threads = table.map(LeaseTable::active_thread_count).unwrap_or(0);
-    if active_threads > 2 {
-        return 1;
+    let free = effective_slots.saturating_sub(active_threads);
+    if active_threads == 0 {
+        free.clamp(2, 8)
+    } else if active_threads <= 2 {
+        free.clamp(1, 4)
+    } else {
+        1
     }
-    budget.cpu_slots.saturating_sub(active_threads).clamp(2, 4)
 }
 
 fn run_shareable(
@@ -809,26 +810,29 @@ fn run_shareable(
                 .map(|r| r.predict(rss_key, 128 << 20))
                 .unwrap_or(128 << 20);
             let lease_table = LeaseTable::open(&home).ok();
-            let tail_threads = choose_tail_threads(job, lease_table.as_ref());
-            let lease_guard = lease_table.as_ref().and_then(|table| {
+            let requested_threads = choose_tail_threads(job, lease_table.as_ref());
+            let (lease_guard, tail_threads) = match lease_table.as_ref().and_then(|table| {
                 let req = AdmissionRequest {
                     unit: job.unit_id,
                     package_family: job.crate_name.clone(),
                     phase,
                     predicted_bytes: predicted,
-                    threads: tail_threads,
+                    threads: requested_threads,
                     priority: true,
                 };
                 table
-                    .admit_blocking_with_timeout(
+                    .admit_adaptive(
                         &req,
                         live_host_budget,
                         Duration::from_millis(10),
-                        Some(Duration::from_secs(15)),
+                        Some(Duration::from_secs(3)),
                     )
                     .ok()
-                    .map(|(g, _, _)| g)
-            });
+                    .map(|(g, _, admitted_threads, _)| (g, admitted_threads))
+            }) {
+                Some((g, t)) => (Some(g), t),
+                None => (None, requested_threads),
+            };
 
             let trace_file = unique_staging_path(&home.join("leases"));
             let ws_virt = std::env::var_os("HSTN_VIRTUAL_WS_ROOT")

@@ -2,6 +2,17 @@
 
 All notable changes to Houston (`hstn`) are documented in this file.
 
+## [0.4.0] - 2026-12-22
+
+### Added
+- **Built-in `hstn serve` CAS Server**: Zero-dependency multi-threaded HTTP/1.1 Keep-Alive CAS daemon (`hstn serve [--bind HOST:PORT] [--dir DIR] [--token TOK]`) serving `/v1/blobs/`, `/v1/probes/`, `/v1/scripts/`, and `/v1/health` with BLAKE3 upload verification, atomic server-side index merging, `HEAD` deduplication, and optional constant-time Bearer token authentication.
+- **Remote `build.rs` Execution Cache**: `buildscript.rs` now pulls and pushes portable `build.rs` execution entries and `OUT_DIR` blobs via Remote CAS (`/v1/scripts/<key>/...`) with local input validation (`rerun-if-changed`, `rerun-if-env-changed`, package scan) and strict `OUT_DIR` path-traversal rejection.
+- **Warp Remote CAS Transport**: `RemoteCas` upgraded to persistent HTTP/1.1 Keep-Alive (`TCP_NODELAY`), `HEAD`-before-`PUT` blob deduplication, and 4-worker parallel BLAKE3-verified blob prefetching — cutting a 100% cold machine (`EMPTY` local `HSTN_HOME` + `EMPTY` `CARGO_TARGET_DIR`) build of the 590-unit `constellation` monolith from `106.20 s` (Stock) to **`8.93 s` (11.9×)** with `542` crate hits and `41/42` remote `build.rs` hits (`0 corrupt` on offline `hstn verify`).
+
+### Fixed & Performance
+- **Pressure-aware admission scheduler**: Replaced binary `Warn` serialization in `sched.rs` with graduated `admission_cpu_slots()` (`Critical` -> 1, `Warn` -> 50%–75% of slots, `Normal` -> 100%) and added `LeaseTable::admit_adaptive()` to step down requested frontend threads immediately on `CpuSlotsFull` instead of stalling 15 s — eliminating a `240.21 s` macOS `Warn`-pressure regression (`240.21 s -> 99.28 s` pure cold build).
+- **Dynamic tail frontend threading**: Enabled adaptive `-Z threads` scaling for both `build` and `check` (up to 8 threads for solo workspace tail crates, capped automatically under memory pressure, overridable up to 16 via `HSTN_TAIL_THREADS`).
+
 ## [0.3.1] - 2026-12-22
 
 ### Fixed

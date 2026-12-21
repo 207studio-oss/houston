@@ -2,6 +2,7 @@ pub mod digest_cache;
 pub mod leases;
 pub mod oracle;
 pub mod remote;
+pub mod server;
 pub mod session;
 pub mod singleflight;
 pub mod store;
@@ -10,6 +11,7 @@ pub use digest_cache::DigestCache;
 pub use leases::{LeaseGuard, LeaseTable, RssStore, live_host_budget};
 pub use oracle::{FsOracle, RootBindings, hash_tree};
 pub use remote::{RemoteCas, RemoteConfig, RemoteEndpoint, RemoteHealth};
+pub use server::{CasServerConfig, RunningCasServer, serve_cas_blocking, spawn_cas_server};
 pub use session::{
     SessionForkRecord, hydrate_best_fork_session, hydrate_fork_session_with_files,
     prune_incremental_sessions, snapshot_incremental_session,
@@ -786,7 +788,17 @@ mod tests {
                             let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                             continue;
                         }
-                        if method == "PUT" {
+                        if method == "HEAD" {
+                            if let Some(bytes) = db_srv.lock().unwrap().get(&path) {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    bytes.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                            } else {
+                                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            }
+                        } else if method == "PUT" {
                             db_srv.lock().unwrap().insert(path, body);
                             let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         } else if method == "GET" {
@@ -867,5 +879,95 @@ mod tests {
         assert!(RemoteConfig::parse_url_with_policy("http://cache.example.com:8080", false, Some("tok".into()), false).is_err());
         assert!(RemoteConfig::parse_url_with_policy("http://cache.example.com:8080", false, Some("tok".into()), true).is_ok());
         assert!(RemoteConfig::parse_url_with_policy("http://127.0.0.1:8080", false, Some("tok".into()), false).is_ok());
+    }
+
+    #[test]
+    fn cas_server_keep_alive_atomic_index_parallel_fetch_and_scripts_work() {
+        let dir = temp_dir("cas-server");
+        let srv = spawn_cas_server(
+            CasServerConfig::new("127.0.0.1:0", dir.join("srv-data"))
+                .with_token(Some("warp-secret".into())),
+        )
+        .unwrap();
+
+        let store_a = CasStore::open(dir.join("home-a")).unwrap();
+        let store_b = CasStore::open(dir.join("home-b")).unwrap();
+        let mut blobs = Vec::new();
+        for idx in 0..6u8 {
+            blobs.push(store_a.put_bytes(&vec![idx.wrapping_add(1); 16 * 1024]).unwrap());
+        }
+        let spans = store_a.put_bytes(b"").unwrap();
+        let diag = store_a.put_bytes(b"{\"stdout\":\"\",\"stderr\":\"\",\"outputs\":[]}").unwrap();
+        let probe = ProbeSpec {
+            bundle: Digest::hash_bytes(b"bundle"),
+            host: "test-host".into(),
+            linker_id: Digest::hash_bytes(b"no-link"),
+            unit_id: sample_unit("srv_crate", TargetKind::Lib).unit_id(),
+            args: vec![ArgToken::literal("--crate-name"), ArgToken::literal("srv_crate")],
+            externs: ExternMap::default(),
+        }
+        .probe_id();
+        let generation = Generation {
+            probe,
+            reads: vec![],
+            interface: Interface { rmeta: blobs[0] },
+            body: Body {
+                members: blobs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &d)| ArchiveMember {
+                        name: format!("m{i}.o"),
+                        digest: d,
+                    })
+                    .collect(),
+                spans,
+                debug: vec![],
+            },
+            diagnostics: diag,
+            session: None,
+            debug_roots: vec![],
+        };
+        store_a.publish_generation(&generation).unwrap();
+
+        let cfg_rw =
+            RemoteConfig::parse_url(&srv.url(), true, Some("warp-secret".into())).unwrap();
+        let remote_rw = RemoteCas::new(cfg_rw).with_local_home(&dir.join("home-a"));
+        assert_eq!(remote_rw.probe_health(), RemoteHealth::Reachable);
+        remote_rw.push_generation(&store_a, &generation).unwrap();
+        remote_rw.push_generation(&store_a, &generation).unwrap();
+
+        let script_key = Digest::hash_bytes(b"bs-key-1").to_hex();
+        let script_entry = b"{\"result\":\"dummy\",\"files\":[]}";
+        remote_rw
+            .push_script_entry(&store_a, &script_key, script_entry, &blobs)
+            .unwrap();
+
+        let cfg_ro =
+            RemoteConfig::parse_url(&srv.url(), false, Some("warp-secret".into())).unwrap();
+        let remote_ro = RemoteCas::new(cfg_ro).with_local_home(&dir.join("home-b"));
+        let oracle_b = FsOracle::new(RootBindings::new(), &store_b);
+        match enter_singleflight_with_remote(&store_b, probe, &oracle_b, Some(&remote_ro)).unwrap()
+        {
+            SingleflightOutcome::Replayed(valid) => {
+                assert_eq!(valid.generation().probe, probe);
+                for (i, b) in blobs.iter().enumerate() {
+                    assert_eq!(store_b.read_blob(b).unwrap(), vec![(i as u8).wrapping_add(1); 16 * 1024]);
+                }
+            }
+            SingleflightOutcome::Produce(_) => panic!("expected hit from built-in CasServer"),
+        }
+
+        let candidates = remote_ro.pull_script_candidates(&script_key);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].1, script_entry);
+
+        let store_c = CasStore::open(dir.join("home-c")).unwrap();
+        assert!(remote_ro.fetch_blobs_into_store(&store_c, &blobs));
+        for b in &blobs {
+            assert!(store_c.verify_blob(b));
+        }
+
+        srv.stop();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
