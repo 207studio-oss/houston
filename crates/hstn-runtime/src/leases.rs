@@ -16,7 +16,7 @@ const DEFAULT_HEADROOM_BYTES: u64 = 2 << 30;
 const DEFAULT_SWAP_CEILING_BYTES: u64 = 4 << 30;
 
 pub struct LeaseGuard {
-    _lock: FileLock,
+    lock: Option<FileLock>,
     path: PathBuf,
     lease: Lease,
 }
@@ -29,6 +29,7 @@ impl LeaseGuard {
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
+        drop(self.lock.take());
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -124,7 +125,7 @@ impl LeaseTable {
         fs::write(&path, payload)?;
         let lock = FileLock::acquire_exclusive(&path)?;
         Ok(LeaseGuard {
-            _lock: lock,
+            lock: Some(lock),
             path,
             lease,
         })

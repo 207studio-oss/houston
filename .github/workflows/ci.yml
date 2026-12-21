@@ -43,7 +43,7 @@ jobs:
           - label: linux-aarch64
             os: ubuntu-24.04-arm
           - label: macos-aarch64
-            os: macos-14
+            os: macos-15
           - label: windows-x86_64
             os: windows-latest
           - label: windows-aarch64
@@ -66,7 +66,7 @@ jobs:
 
   macos-release:
     name: macOS Debug Matrix & Release Leak Check (debug=${{ matrix.debug_mode }})
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
@@ -94,7 +94,7 @@ jobs:
           - label: linux-x86_64
             os: ubuntu-latest
           - label: macos-aarch64
-            os: macos-14
+            os: macos-15
           - label: windows-x86_64
             os: windows-latest
     steps:

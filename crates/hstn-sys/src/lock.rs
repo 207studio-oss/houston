@@ -105,6 +105,9 @@ fn unlock_file(file: &File) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+const WINDOWS_LOCK_OFFSET: u32 = 0x4000_0000;
+
+#[cfg(windows)]
 fn lock_file(file: &File, exclusive: bool, nonblocking: bool) -> io::Result<bool> {
     use std::os::windows::io::AsRawHandle;
 
@@ -142,7 +145,7 @@ fn lock_file(file: &File, exclusive: bool, nonblocking: bool) -> io::Result<bool
     let mut ov = Overlapped {
         internal: 0,
         internal_high: 0,
-        offset: 0,
+        offset: WINDOWS_LOCK_OFFSET,
         offset_high: 0,
         event: std::ptr::null_mut(),
     };
@@ -183,7 +186,7 @@ fn unlock_file(file: &File) -> io::Result<()> {
     let mut ov = Overlapped {
         internal: 0,
         internal_high: 0,
-        offset: 0,
+        offset: WINDOWS_LOCK_OFFSET,
         offset_high: 0,
         event: std::ptr::null_mut(),
     };

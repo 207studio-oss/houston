@@ -23,13 +23,37 @@ fn tracked(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+const GENERIC_ACCOUNTS: &[&str] = &[
+    "runner",
+    "runneradmin",
+    "root",
+    "admin",
+    "administrator",
+    "user",
+    "ubuntu",
+    "vscode",
+    "codespace",
+];
+
 fn private_words(root: &Path) -> Vec<String> {
     let mut words: Vec<String> = ["Users", "home"].iter().map(|d| format!("/{d}/")).collect();
     words.push(["C:", "Users", ""].join("\\"));
-    if let Ok(home) = std::env::var("HOME")
-        && let Some(name) = Path::new(&home).file_name()
-    {
-        words.push(name.to_string_lossy().into_owned());
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(var)
+            && !home.is_empty()
+        {
+            if !words.iter().any(|w| w == &home) {
+                words.push(home.clone());
+            }
+            if let Some(name) = Path::new(&home).file_name().and_then(|n| n.to_str())
+                && !GENERIC_ACCOUNTS
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(name))
+                && !words.iter().any(|w| w == name)
+            {
+                words.push(name.to_string());
+            }
+        }
     }
     if let Ok(text) = std::fs::read_to_string(root.join(".leak-words")) {
         words.extend(

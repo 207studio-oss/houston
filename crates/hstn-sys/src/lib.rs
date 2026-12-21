@@ -71,8 +71,10 @@ mod tests {
         let dir = temp_dir("locks");
         let lock_path = dir.join("probe.lock");
 
+        fs::write(&lock_path, b"lease-payload").unwrap();
         let ex = FileLock::acquire_exclusive(&lock_path).unwrap();
         assert!(FileLock::is_held_by_other(&lock_path));
+        assert_eq!(fs::read(&lock_path).unwrap(), b"lease-payload");
         assert!(FileLock::try_exclusive(&lock_path).unwrap().is_none());
         assert!(FileLock::try_shared(&lock_path).unwrap().is_none());
         drop(ex);

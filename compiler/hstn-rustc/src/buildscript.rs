@@ -231,35 +231,86 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+fn strip_verbatim(s: &str) -> Option<String> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        Some(format!(r"\\{rest}"))
+    } else {
+        s.strip_prefix(r"\\?\").map(String::from)
+    }
+}
+
+fn push_unique_pair(pairs: &mut Vec<(String, &'static str)>, s: String, tok: &'static str) {
+    if s.len() > 1 && !pairs.iter().any(|(existing, _)| existing == &s) {
+        pairs.push((s, tok));
+    }
+}
+
+fn push_unique_needle(needles: &mut Vec<(Vec<u8>, &'static str)>, b: Vec<u8>, tok: &'static str) {
+    if b.len() > 1
+        && !needles
+            .iter()
+            .any(|(existing, existing_tok)| existing == &b && *existing_tok == tok)
+    {
+        needles.push((b, tok));
+    }
+}
+
 struct RootMap {
+    primary: Vec<(&'static str, String)>,
     pairs: Vec<(String, &'static str)>,
+    baked_needles: Vec<(Vec<u8>, &'static str)>,
     pkg: PathBuf,
 }
 
 impl RootMap {
     fn new(pkg: PathBuf, out_dir: PathBuf, target: PathBuf, cargo: PathBuf) -> Self {
+        let mut primary: Vec<(&'static str, String)> = Vec::new();
         let mut pairs: Vec<(String, &'static str)> = Vec::new();
+        let mut baked_needles: Vec<(Vec<u8>, &'static str)> = Vec::new();
         for (p, tok) in [
             (&out_dir, "$HSTN_BS_OUT"),
             (&target, "$HSTN_BS_TARGET"),
             (&pkg, "$HSTN_BS_PKG"),
             (&cargo, "$HSTN_BS_CARGO"),
         ] {
+            let mut variants: Vec<String> = Vec::new();
             if let Some(s) = p.to_str().map(|s| s.trim_end_matches(['/', '\\']))
                 && s.len() > 1
             {
-                pairs.push((s.to_string(), tok));
+                primary.push((tok, s.to_string()));
+                variants.push(s.to_string());
+                if let Some(stripped) = strip_verbatim(s) {
+                    variants.push(stripped);
+                }
             }
             if let Ok(c) = fs::canonicalize(p)
                 && let Some(cs) = c.to_str().map(|s| s.trim_end_matches(['/', '\\']))
                 && cs.len() > 1
-                && !pairs.iter().any(|(existing, _)| existing == cs)
             {
-                pairs.push((cs.to_string(), tok));
+                variants.push(cs.to_string());
+                if let Some(stripped) = strip_verbatim(cs) {
+                    variants.push(stripped);
+                }
+            }
+            for v in variants {
+                if v.contains('\\') {
+                    let fwd = v.replace('\\', "/");
+                    let esc = v.replace('\\', r"\\");
+                    push_unique_pair(&mut pairs, fwd.clone(), tok);
+                    push_unique_needle(&mut baked_needles, fwd.into_bytes(), tok);
+                    push_unique_needle(&mut baked_needles, esc.into_bytes(), tok);
+                }
+                push_unique_pair(&mut pairs, v.clone(), tok);
+                push_unique_needle(&mut baked_needles, v.into_bytes(), tok);
             }
         }
         pairs.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
-        Self { pairs, pkg }
+        Self {
+            primary,
+            pairs,
+            baked_needles,
+            pkg,
+        }
     }
 
     fn normalize(&self, text: &str) -> String {
@@ -272,15 +323,8 @@ impl RootMap {
 
     fn restore(&self, text: &str) -> String {
         let mut out = text.to_string();
-        for tok in [
-            "$HSTN_BS_OUT",
-            "$HSTN_BS_TARGET",
-            "$HSTN_BS_PKG",
-            "$HSTN_BS_CARGO",
-        ] {
-            if let Some((root, _)) = self.pairs.iter().find(|(_, t)| *t == tok) {
-                out = out.replace(tok, root);
-            }
+        for (tok, root) in &self.primary {
+            out = out.replace(tok, root);
         }
         out
     }
@@ -296,16 +340,16 @@ impl RootMap {
     }
 
     fn root_for(&self, tok: &str) -> Option<&str> {
-        self.pairs
+        self.primary
             .iter()
-            .find(|(_, t)| *t == tok)
-            .map(|(s, _)| s.as_str())
+            .find(|(t, _)| *t == tok)
+            .map(|(_, s)| s.as_str())
     }
 
     fn baked_tokens(&self, bytes: &[u8]) -> Vec<&'static str> {
         let mut out = Vec::new();
-        for (root, tok) in &self.pairs {
-            if contains_subslice(bytes, root.as_bytes()) && !out.contains(tok) {
+        for (needle, tok) in &self.baked_needles {
+            if contains_subslice(bytes, needle) && !out.contains(tok) {
                 out.push(*tok);
             }
         }
@@ -701,4 +745,45 @@ pub fn run_trampoline(argv0: &Path, args: Vec<OsString>, home: PathBuf, bundle: 
             .and_then(|_gc| run.ingest(&store, &key, started, out_s, err_s));
     }
     ExitCode::from(status.code().unwrap_or(1) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_map_detects_windows_escaped_mixed_and_verbatim_baked_paths() {
+        let pkg = PathBuf::from(r"D:\work\WS~1\pkg_a");
+        let target = PathBuf::from(r"D:\work\WS~1\target-a");
+        let out_dir = PathBuf::from(r"D:\work\WS~1\target-a\debug\build\bs_taint/28a2cccb993d10d8\out");
+        let cargo = PathBuf::from(r"D:\work\cargo");
+        let roots = RootMap::new(pkg, out_dir.clone(), target.clone(), cargo);
+
+        let rust_escaped = format!("pub const BAKED: &str = {:?};\n", out_dir.to_str().unwrap());
+        let tokens = roots.baked_tokens(rust_escaped.as_bytes());
+        assert!(tokens.contains(&"$HSTN_BS_OUT"), "missing OUT token: {tokens:?}");
+        assert!(tokens.contains(&"$HSTN_BS_TARGET"), "missing TARGET token: {tokens:?}");
+
+        let fwd_slash = r#"const P: &str = "D:/work/WS~1/target-a/debug/build/bs_taint";"#;
+        assert!(roots.baked_tokens(fwd_slash.as_bytes()).contains(&"$HSTN_BS_TARGET"));
+
+        assert_eq!(roots.root_for("$HSTN_BS_TARGET"), target.to_str());
+        assert_eq!(
+            roots.restore("cargo:rustc-link-search=native=$HSTN_BS_OUT"),
+            format!("cargo:rustc-link-search=native={}", out_dir.to_str().unwrap())
+        );
+
+        let verbatim = RootMap::new(
+            PathBuf::from(r"\\?\D:\work\longname\pkg"),
+            PathBuf::from(r"\\?\D:\work\longname\target-a\out"),
+            PathBuf::from(r"\\?\D:\work\longname\target-a"),
+            PathBuf::from(r"\\?\D:\work\cargo"),
+        );
+        let stripped_escaped = r#"pub const P: &str = "D:\\work\\longname\\target-a\\out";"#;
+        assert!(
+            verbatim
+                .baked_tokens(stripped_escaped.as_bytes())
+                .contains(&"$HSTN_BS_TARGET")
+        );
+    }
 }
