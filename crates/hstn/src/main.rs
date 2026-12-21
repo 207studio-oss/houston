@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
-use hstn_runtime::{CasStore, RssStore, live_host_budget};
+use hstn_runtime::{CasStore, RemoteCas, RemoteConfig, RemoteEndpoint, RssStore, live_host_budget};
 use hstn_sys::{host_profile, is_executable_file, memory_snapshot, wait_with_maxrss};
 
 const DEFAULT_CAP_BYTES: u64 = 8 << 30;
@@ -110,6 +110,19 @@ fn cmd_status(home: &Path) -> io::Result<()> {
         human_bytes(configured_cap())
     );
     println!("rss peaks tracked: {}", rss.entry_count());
+    match RemoteConfig::from_env() {
+        None => println!("remote: disabled"),
+        Some(Err(err)) => println!("remote: invalid ({err})"),
+        Some(Ok(cfg)) => {
+            let mode = if cfg.writable { "read-write" } else { "read-only" };
+            let remote = RemoteCas::new(cfg.clone()).with_local_home(home);
+            println!(
+                "remote: {} · mode={mode} · health={:?}",
+                cfg.endpoint.display_sanitized(),
+                remote.probe_health()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -209,6 +222,25 @@ fn cmd_doctor(home: &Path) -> io::Result<()> {
         usage.generation_count,
         rss.entry_count()
     );
+    match RemoteConfig::from_env() {
+        None => println!("  remote: disabled"),
+        Some(Err(err)) => println!("  remote: invalid ({err})"),
+        Some(Ok(cfg)) => {
+            let mode = if cfg.writable { "read-write" } else { "read-only" };
+            let remote = RemoteCas::new(cfg.clone()).with_local_home(home);
+            println!(
+                "  remote: {} · mode={mode} · auth={} · health={:?}",
+                cfg.endpoint.display_sanitized(),
+                if cfg.has_token() { "bearer" } else { "none" },
+                remote.probe_health()
+            );
+            if matches!(cfg.endpoint, RemoteEndpoint::Http { .. }) && cfg.has_token() {
+                println!(
+                    "  warning: remote CAS sends bearer credentials over plaintext HTTP (use only on trusted networks or TLS tunnels)"
+                );
+            }
+        }
+    }
 
     if let Some(cfg) = cargo_config_path()
         && let Ok(text) = fs::read_to_string(&cfg)

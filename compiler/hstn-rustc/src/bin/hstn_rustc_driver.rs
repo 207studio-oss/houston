@@ -8,6 +8,8 @@ extern crate rustc_span;
 
 #[path = "../driver.rs"]
 mod driver;
+#[path = "../trace.rs"]
+mod trace;
 
 use std::path::Path;
 use std::process::ExitCode;

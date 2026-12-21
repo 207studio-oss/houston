@@ -22,10 +22,10 @@ pub struct FileStamp {
 }
 
 pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
-    let meta = fs::metadata(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path)?;
         let mtime_ns = (meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128).max(0)
             as u128;
         let ctime_ns = (meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128).max(0)
@@ -40,8 +40,13 @@ pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
             coarse_time,
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        windows_file_stamp(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = fs::metadata(path)?;
         let mtime_ns = meta
             .modified()
             .ok()
@@ -259,6 +264,218 @@ fn linux_ficlone(src: &Path, dst: &Path) -> io::Result<()> {
         return Ok(());
     }
     Err(io::Error::last_os_error())
+}
+
+#[cfg(windows)]
+fn windows_file_stamp(path: &Path) -> io::Result<FileStamp> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_ALL: u32 = 0x0000_0007;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_BASIC_INFO_CLASS: i32 = 0;
+    const DRIVE_FIXED: u32 = 3;
+    const UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct FileBasicInfo {
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        file_attributes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(
+            file: *mut c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+        fn GetVolumeInformationByHandleW(
+            file: *mut c_void,
+            volume_name_buf: *mut u16,
+            volume_name_size: u32,
+            volume_serial_number: *mut u32,
+            max_component_len: *mut u32,
+            fs_flags: *mut u32,
+            fs_name_buf: *mut u16,
+            fs_name_size: u32,
+        ) -> i32;
+        fn GetFinalPathNameByHandleW(
+            file: *mut c_void,
+            path_buf: *mut u16,
+            path_len: u32,
+            flags: u32,
+        ) -> u32;
+        fn GetDriveTypeW(root_path: *const u16) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    struct HandleGuard(*mut c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    if wide[..wide.len() - 1].contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
+    }
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == (-1isize as *mut c_void) {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = HandleGuard(handle);
+
+    let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dev = info.volume_serial_number as u64;
+    let ino = ((info.file_index_high as u64) << 32) | (info.file_index_low as u64);
+    let size = ((info.file_size_high as u64) << 32) | (info.file_size_low as u64);
+
+    let filetime_to_ns = |ticks: i64| -> u128 {
+        (((ticks as i128) - UNIX_EPOCH_TICKS).max(0) as u128).saturating_mul(100)
+    };
+
+    let mut basic: FileBasicInfo = unsafe { std::mem::zeroed() };
+    let basic_ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FILE_BASIC_INFO_CLASS,
+            (&mut basic as *mut FileBasicInfo).cast::<c_void>(),
+            std::mem::size_of::<FileBasicInfo>() as u32,
+        )
+    } != 0;
+
+    let (mtime_ns, ctime_ns) = if basic_ok {
+        (
+            filetime_to_ns(basic.last_write_time),
+            if basic.change_time > UNIX_EPOCH_TICKS as i64 {
+                filetime_to_ns(basic.change_time)
+            } else {
+                0
+            },
+        )
+    } else {
+        let lw = ((info.last_write_time.high as i64) << 32) | (info.last_write_time.low as i64);
+        (filetime_to_ns(lw), 0)
+    };
+
+    let mut fs_name = [0u16; 32];
+    let is_ntfs = unsafe {
+        GetVolumeInformationByHandleW(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    } != 0
+        && {
+            let len = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+            String::from_utf16_lossy(&fs_name[..len]).eq_ignore_ascii_case("NTFS")
+        };
+
+    let is_fixed_drive = {
+        let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+        if (6..32_768).contains(&needed) {
+            let mut final_buf = vec![0u16; needed as usize + 1];
+            let n = unsafe {
+                GetFinalPathNameByHandleW(
+                    handle,
+                    final_buf.as_mut_ptr(),
+                    final_buf.len() as u32,
+                    0,
+                )
+            } as usize;
+            if n >= 6
+                && final_buf[0..4] == [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]
+                && final_buf[5] == b':' as u16
+            {
+                let root = [final_buf[4], b':' as u16, b'\\' as u16, 0];
+                unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+
+    let coarse_time = !is_ntfs
+        || !is_fixed_drive
+        || dev == 0
+        || ino == 0
+        || ctime_ns == 0
+        || (mtime_ns % 1_000_000_000 == 0 && ctime_ns % 1_000_000_000 == 0);
+
+    Ok(FileStamp {
+        dev,
+        ino,
+        size,
+        mtime_ns,
+        ctime_ns,
+        coarse_time,
+    })
 }
 
 #[cfg(windows)]

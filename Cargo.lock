@@ -63,7 +63,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "hstn"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hstn-core",
  "hstn-runtime",
@@ -72,14 +72,14 @@ dependencies = [
 
 [[package]]
 name = "hstn-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
 ]
 
 [[package]]
 name = "hstn-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "hstn-core",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "hstn-sys"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hstn-core",
  "libc",

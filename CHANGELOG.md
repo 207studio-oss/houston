@@ -2,6 +2,21 @@
 
 All notable changes to Houston (`hstn`) are documented in this file.
 
+## [0.3.0] - 2026-12-21
+
+### Added
+- **Optional Remote CAS (`HSTN_REMOTE_URL`)**: Zero-dependency `file://` and `http://` (over `std::net::TcpStream`) shared cache backend with `HSTN_REMOTE_WRITE=1`, `HSTN_REMOTE_TOKEN`, strict BLAKE3 verification, bounded response/generation budgets, 15 s negative-health cooldown, manifest validation on replay, and live remote health reporting in `hstn status` / `hstn doctor`.
+- **Conservative Linux ELF `debug != 0` cross-worktree sharing**: Linked non-incremental Linux ELF targets emit `--remap-path-scope=debuginfo,object` (`DebugSharing::RemappedElf`) with byte-level taint verification as the final gate, while Mach-O (`N_OSO`) and Windows PDB remain safely pinned to `Root::Target`.
+- **Native Windows Win32 `FileStamp` & driver PAL**: `crates/hstn-sys` now computes real NTFS `FileStamp` via `CreateFileW`, `GetFileInformationByHandle`, `GetFileInformationByHandleEx(FileBasicInfo)` (`ChangeTime`), `GetVolumeInformationByHandleW`, and `GetDriveTypeW` (`DRIVE_FIXED`), unlocking `DigestCache` on Windows, alongside PAL `configure_driver_environment` for cross-OS driver library resolution.
+- **Native Windows installer & 5-host prebuilt release pipeline**: Added `scripts/install.ps1`, hardened `scripts/install.sh` with `--locked`, upgraded CI actions to Node 24 (`actions/checkout@v7`), expanded the live `compiler-driver` CI matrix to all 5 hosts (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`, `windows-aarch64`), and added `.github/workflows/release.yml` with relocated sysroot smoke tests and `SHA256SUMS.txt`.
+
+### Performance
+- **Cold `cargo check` acceleration**: Eliminated O(N²) `RssStore` JSON lock contention via O(1) sharded 51-byte binary records, switched active leases and `CompileTrace` to compact binary formats (`HLSE` / `HSTNTR01`), added `EmitClass::CheckMetadata` with single-read inline `.rmeta` hash+scan (up to 16 MiB) and fast-path empty-probe / store open checks, and scaled macOS idle-swap headroom cleanly — cutting 552-crate monolith 100% cold `cargo check` from `86.04 s` (`v0.2.0`) to `63.07 s` (matching/beating Stock `64.10 s`, while warm clean-target check hits `2.82 s` / 22.7×).
+
+### Security & Hardening
+- **Replay manifest validation**: `replay_generation` validates all output roots (`Root::Target` only), member declarations, executable flags, and symlink-safe destinations before writing any output.
+- **Lease & Remote CAS hardening**: Serialized lease creation/cleanup under `coord.lock`, enforced HTTP host/prefix/token validation and loopback-default plaintext-token policy, acquired GC leases prior to remote blob checks, and enforced bounded trace/file reads.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

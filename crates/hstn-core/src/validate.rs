@@ -57,10 +57,10 @@ impl ValidatedGeneration {
     }
 }
 
-pub fn validate(
-    generation: Generation,
+pub fn validate_inputs(
+    generation: &Generation,
     oracle: &impl InputOracle,
-) -> Result<ValidatedGeneration, ValidationError> {
+) -> Result<(), ValidationError> {
     for read in &generation.reads {
         match read {
             Read::File { path, digest } => {
@@ -95,6 +95,14 @@ pub fn validate(
             }
         }
     }
+    Ok(())
+}
+
+pub fn validate(
+    generation: Generation,
+    oracle: &impl InputOracle,
+) -> Result<ValidatedGeneration, ValidationError> {
+    validate_inputs(&generation, oracle)?;
     for blob in generation.required_blobs() {
         if !oracle.has_blob(&blob) {
             return Err(ValidationError::MissingBlob(blob));

@@ -21,6 +21,12 @@ A real-world 36-member Rust workspace containing a 218k-LOC monolith crate, heav
 | `cargo build --lib` — 2nd worktree (full LLVM) | 143.79 s | **4.83 s** | **29.8×** | 544/546 crates hit (99.6%), 42/42 `build.rs` hit (100%) |
 | `cargo build --lib` — 3rd worktree, 1-file edit | 143.79 s | **60.18 s** | **2.4×** | 543/546 crates hit, 42/42 `build.rs` hit (`incremental=false` host config) |
 
+### v0.3.0 Cold `cargo check` Acceleration (`-j 10`, `CARGO_INCREMENTAL=0`, `--offline --locked`)
+
+| Workload | Stock Cargo (cold) | Houston v0.2.0 (cold) | Houston v0.3.0 (100% cold) | Houston v0.3.0 (2nd target warm) |
+| :--- | ---: | ---: | ---: | ---: |
+| `cargo check` (552 crates, 42 `build.rs`) | 64.10 s | 86.04 s | **63.07 s (1.02× vs Stock cold)** | **2.82 s (22.7×)** |
+
 ### v0.2.0 Cold-Build & Streaming Pipelining Re-Measurement (`-j 10`, `CARGO_INCREMENTAL=0`, `--offline --locked`)
 
 | Workload | Stock Cargo (cold) | Houston LLVM (100% cold) | Houston Cranelift (100% cold) | Houston LLVM (2nd worktree warm) |

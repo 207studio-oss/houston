@@ -82,7 +82,18 @@ rustup toolchain install nightly --component rustc-dev llvm-tools-preview
 ./scripts/install.sh
 ```
 
-`./scripts/install.sh` builds and installs `hstn`, `hstn-rustc`, and `hstn-rustc-driver` side-by-side into `~/.local/bin` (override with `HSTN_INSTALL_DIR=/path/to/bin`).
+On Windows (PowerShell):
+
+```powershell
+rustup toolchain install nightly --component rustc-dev llvm-tools-preview
+.\scripts\install.ps1
+```
+
+Both installers build and install `hstn`, `hstn-rustc`, and `hstn-rustc-driver` side-by-side into `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows; override with `HSTN_INSTALL_DIR`).
+
+### Optional Shared Remote CAS
+
+Set `HSTN_REMOTE_URL` to share verified generations across machines over `file://` or `http://` (set `HSTN_REMOTE_WRITE=1` on writers, and optional `HSTN_REMOTE_TOKEN` for bearer auth). Every pulled blob and generation is verified with BLAKE3 and validated against local inputs before replay; run `hstn doctor` or `hstn status` to inspect remote health.
 
 ### Daily Commands
 
@@ -153,7 +164,7 @@ cargo run --manifest-path tests/compat/Cargo.toml --release --bin hstn_bench -- 
 ## Documentation & Community
 
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — full benchmark methodology, hardware specs, and caveats
-- [CHANGELOG.md](CHANGELOG.md) — release history (`v0.2.0`)
+- [CHANGELOG.md](CHANGELOG.md) — release history (`v0.3.0`)
 - [CONTRIBUTING.md](CONTRIBUTING.md) — architecture boundaries, mutation-test rule, and PR checklist
 - [SECURITY.md](SECURITY.md) — private vulnerability reporting
 

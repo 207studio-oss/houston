@@ -47,8 +47,10 @@ pub struct CasStore {
 
 impl CasStore {
     pub fn open(root: PathBuf) -> io::Result<Self> {
-        for sub in ["blobs", "generations", "sessions", "views", "leases", "probes"] {
-            fs::create_dir_all(root.join(sub))?;
+        if !root.join("probes").is_dir() {
+            for sub in ["blobs", "generations", "sessions", "views", "leases", "probes"] {
+                fs::create_dir_all(root.join(sub))?;
+            }
         }
         Ok(Self { root })
     }
@@ -76,10 +78,45 @@ impl CasStore {
 
     pub fn put_bytes(&self, bytes: &[u8]) -> io::Result<Digest> {
         let digest = Digest::hash_bytes(bytes);
-        let dst = self.blob_path(&digest);
+        self.install_verified_bytes(&digest, bytes)?;
+        Ok(digest)
+    }
+
+    pub fn put_verified_blob_bytes(&self, expected: &Digest, bytes: &[u8]) -> io::Result<()> {
+        let actual = Digest::hash_bytes(bytes);
+        if &actual != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("remote blob digest mismatch: expected {expected}, got {actual}"),
+            ));
+        }
+        self.install_verified_bytes(expected, bytes)
+    }
+
+    pub fn put_bytes_and_scan<T: Copy + Eq>(
+        &self,
+        bytes: &[u8],
+        needles: &[(T, Vec<u8>)],
+    ) -> io::Result<(Digest, Vec<T>)> {
+        let digest = Digest::hash_bytes(bytes);
+        let mut matched: Vec<T> = Vec::new();
+        for (tag, needle) in needles {
+            if !needle.is_empty()
+                && !matched.contains(tag)
+                && memmem::find(bytes, needle).is_some()
+            {
+                matched.push(*tag);
+            }
+        }
+        self.install_verified_bytes(&digest, bytes)?;
+        Ok((digest, matched))
+    }
+
+    fn install_verified_bytes(&self, digest: &Digest, bytes: &[u8]) -> io::Result<()> {
+        let dst = self.blob_path(digest);
         if dst.is_file() {
-            if self.verify_blob(&digest) {
-                return Ok(digest);
+            if self.verify_blob(digest) {
+                return Ok(());
             }
             let _ = remove_read_only_file(&dst);
         }
@@ -95,12 +132,12 @@ impl CasStore {
             return Err(err);
         }
         if let Err(err) = fs::rename(&staged, &dst) {
-            let _ = fs::remove_file(&staged);
-            if !self.verify_blob(&digest) {
+            let _ = remove_read_only_file(&staged);
+            if !self.verify_blob(digest) {
                 return Err(err);
             }
         }
-        Ok(digest)
+        Ok(())
     }
 
     pub fn put_file(&self, src: &Path) -> io::Result<Digest> {
@@ -124,7 +161,7 @@ impl CasStore {
             return Err(err);
         }
         if let Err(err) = fs::rename(&staged, &dst) {
-            let _ = fs::remove_file(&staged);
+            let _ = remove_read_only_file(&staged);
             if !self.verify_blob(&digest) {
                 return Err(err);
             }
@@ -167,7 +204,7 @@ impl CasStore {
             return Err(err);
         }
         if let Err(err) = fs::rename(&staged, &dst) {
-            let _ = fs::remove_file(&staged);
+            let _ = remove_read_only_file(&staged);
             if !self.verify_blob(&digest) {
                 return Err(err);
             }
@@ -201,6 +238,10 @@ impl CasStore {
         let encoded = encode_generation(generation);
         write_atomic(&path, &encoded)?;
         Ok(input_id)
+    }
+
+    pub fn has_probe_dir(&self, probe: ProbeId) -> bool {
+        self.probe_generations_dir(probe).is_dir()
     }
 
     pub fn generations_for_probe(&self, probe: ProbeId) -> io::Result<Vec<Generation>> {

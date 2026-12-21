@@ -1,5 +1,54 @@
+use std::ffi::{OsStr, OsString};
 use std::io;
-use std::process::{Child, ExitStatus};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus};
+
+pub fn prepend_env_search_dirs(current: Option<&OsStr>, dirs: &[PathBuf]) -> io::Result<OsString> {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        if !dir.as_os_str().is_empty() && !entries.contains(dir) {
+            entries.push(dir.clone());
+        }
+    }
+    if let Some(raw) = current {
+        for existing in std::env::split_paths(raw) {
+            if !existing.as_os_str().is_empty() && !entries.contains(&existing) {
+                entries.push(existing);
+            }
+        }
+    }
+    std::env::join_paths(entries).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+pub fn configure_driver_environment(cmd: &mut Command, sysroot: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let extra = [sysroot.join("bin"), sysroot.join("lib")];
+        let joined = prepend_env_search_dirs(std::env::var_os("PATH").as_deref(), &extra)?;
+        cmd.env("PATH", joined);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let extra = [sysroot.join("lib")];
+        let joined =
+            prepend_env_search_dirs(std::env::var_os("LD_LIBRARY_PATH").as_deref(), &extra)?;
+        cmd.env("LD_LIBRARY_PATH", joined);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let extra = [sysroot.join("lib")];
+        let joined = prepend_env_search_dirs(
+            std::env::var_os("DYLD_FALLBACK_LIBRARY_PATH").as_deref(),
+            &extra,
+        )?;
+        cmd.env("DYLD_FALLBACK_LIBRARY_PATH", joined);
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (cmd, sysroot);
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct ChildResult {

@@ -10,7 +10,8 @@ use rustc_driver::{Callbacks, Compilation};
 use rustc_interface::interface::{Compiler, Config};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::source_map::{FileLoader, RealFileLoader};
-use serde_json::{Value, json};
+
+use crate::trace::{CompileTrace, encode_trace};
 
 #[derive(Default)]
 struct TraceState {
@@ -129,34 +130,22 @@ pub fn run_traced_in_process(args: &[String], trace_file: &Path) -> ExitCode {
     let ok = rustc_driver::catch_fatal_errors(|| rustc_driver::compiler_entrypoint(args, &mut cb))
         .is_ok();
     if ok && let Ok(guard) = state.lock() {
-        let files: Vec<Value> = guard
-            .files
-            .iter()
-            .filter_map(|(p, d)| Some(json!([p.to_str()?, d.to_hex()])))
-            .collect();
-        let absents: Vec<Value> = guard
-            .absents
-            .iter()
-            .filter_map(|p| Some(json!(p.to_str()?)))
-            .collect();
-        let envs: Vec<Value> = guard
-            .envs
-            .iter()
-            .map(|(k, v)| json!([k, v.map(|d| d.to_hex())]))
-            .collect();
-        let outputs: Vec<Value> = guard
-            .outputs
-            .iter()
-            .filter_map(|p| Some(json!(p.to_str()?)))
-            .collect();
-        let doc = json!({
-            "files": files,
-            "absents": absents,
-            "envs": envs,
-            "outputs": outputs,
-        });
-        if let Ok(bytes) = serde_json::to_vec(&doc) {
-            let _ = fs::write(trace_file, bytes);
+        let trace = CompileTrace {
+            files: guard
+                .files
+                .iter()
+                .map(|(p, d)| (p.clone(), *d))
+                .collect(),
+            absents: guard.absents.iter().cloned().collect(),
+            envs: guard
+                .envs
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            outputs: guard.outputs.iter().cloned().collect(),
+        };
+        if let Ok(encoded) = encode_trace(&trace) {
+            let _ = fs::write(trace_file, encoded);
         }
     }
     if ok {

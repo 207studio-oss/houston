@@ -53,6 +53,20 @@ impl DigestCache {
         let _ = write_atomic(&slot, &encode_record(&stamp, &digest));
     }
 
+    pub fn seed_if_unchanged(&self, path: &Path, before: FileStamp, digest: Digest) {
+        if !stamp_cacheable(&before) {
+            return;
+        }
+        let Ok(after) = file_stamp(path) else {
+            return;
+        };
+        if after != before {
+            return;
+        }
+        let slot = self.slot_path(path);
+        let _ = write_atomic(&slot, &encode_record(&after, &digest));
+    }
+
     fn slot_path(&self, path: &Path) -> PathBuf {
         let key = Digest::hash_bytes(&path_to_os_bytes(path)).to_hex();
         self.dir.join(&key[..2]).join(format!("{key}.stamp"))

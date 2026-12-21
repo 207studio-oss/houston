@@ -18,7 +18,7 @@ jobs:
     name: Hygiene & Leak Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check tracked files for local paths
         shell: bash
         run: |
@@ -49,7 +49,7 @@ jobs:
           - label: windows-aarch64
             os: windows-11-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -72,7 +72,7 @@ jobs:
       matrix:
         debug_mode: ["0", "line-tables-only"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -93,20 +93,25 @@ jobs:
         include:
           - label: linux-x86_64
             os: ubuntu-latest
+          - label: linux-aarch64
+            os: ubuntu-24.04-arm
           - label: macos-aarch64
             os: macos-15
           - label: windows-x86_64
             os: windows-latest
+          - label: windows-aarch64
+            os: windows-11-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rustc-dev, llvm-tools-preview, clippy
-      - name: Build hstn, hstn-rustc shim, and hstn-rustc-driver
+      - name: Build and unit-test hstn, hstn-rustc shim, and hstn-rustc-driver
         shell: bash
         run: |
           set -euo pipefail
           cargo build -p hstn --release --locked
+          cargo test --manifest-path compiler/hstn-rustc/Cargo.toml --bin hstn-rustc --locked
           cargo build --manifest-path compiler/hstn-rustc/Cargo.toml --bins --release --locked
           cargo clippy --manifest-path compiler/hstn-rustc/Cargo.toml --all-targets --locked -- -D warnings
       - name: Run live tests/compat against pinned hstn-rustc

@@ -1,9 +1,9 @@
 mod buildscript;
 mod plan;
+mod trace;
 
 use std::collections::BTreeMap;
 use std::env::consts::EXE_SUFFIX;
-use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read as IoRead, Write};
 use std::path::{Path, PathBuf};
@@ -15,22 +15,25 @@ use hstn_core::{
     RPath, Read, Root, RssKey, SessionId, ValidatedGeneration, Warmth,
 };
 use hstn_runtime::{
-    CasStore, DigestCache, FsOracle, LeaseTable, RssStore, SingleflightOutcome, enter_singleflight,
-    hydrate_best_fork_session, live_host_budget, prune_incremental_sessions,
-    snapshot_incremental_session,
+    CasStore, DigestCache, FsOracle, LeaseTable, RemoteCas, RssStore, SingleflightOutcome,
+    enter_singleflight_with_remote, hydrate_best_fork_session, live_host_budget,
+    prune_incremental_sessions, snapshot_incremental_session,
 };
 use hstn_sys::{
-    ObjectFormat, host_profile, install_new_inode_atomic, is_executable_file, os_bytes_to_path,
-    unique_staging_path, wait_with_maxrss, write_atomic,
+    configure_driver_environment, file_stamp, install_new_inode_atomic, is_executable_file,
+    os_bytes_to_path, unique_staging_path, wait_with_maxrss, write_atomic,
 };
 use serde_json::{Value, json};
 
 use plan::{
-    CompilePlan, ParsedJob, absolutize, classify, collect_root_byte_variants, path_to_rpath,
-    prepare_compile_args, replace_roots_with_tokens, restore_root_tokens,
+    CompilePlan, DebugSharing, EmitClass, ParsedJob, absolutize, classify,
+    collect_root_byte_variants, path_to_rpath, prepare_compile_args, replace_roots_with_tokens,
+    restore_root_tokens,
 };
+use trace::{CompileTrace, MAX_TRACE_BYTES, decode_trace};
 
 const INTERNAL_TRACE_ENV: &str = "HSTN_INTERNAL_TRACE";
+const INLINE_RMETA_SCAN_CAP: u64 = 16 * 1024 * 1024;
 
 fn hstn_home() -> PathBuf {
     if let Some(v) = std::env::var_os("HSTN_HOME")
@@ -51,7 +54,20 @@ fn pinned_sysroot() -> PathBuf {
     {
         return PathBuf::from(v);
     }
-    PathBuf::from(env!("HSTN_PINNED_SYSROOT"))
+    let compiled = PathBuf::from(env!("HSTN_PINNED_SYSROOT"));
+    if compiled.is_dir() {
+        return compiled;
+    }
+    if let Ok(out) = Command::new("rustc").args(["--print", "sysroot"]).output()
+        && out.status.success()
+        && let Ok(text) = String::from_utf8(out.stdout)
+    {
+        let p = PathBuf::from(text.trim());
+        if p.is_dir() {
+            return p;
+        }
+    }
+    compiled
 }
 
 fn bundle_digest() -> Digest {
@@ -104,32 +120,10 @@ fn log_event(line: &str) {
     }
 }
 
-fn prepend_search_dirs(current: Option<&OsStr>, dirs: &[PathBuf]) -> Option<OsString> {
-    let mut entries: Vec<PathBuf> = Vec::new();
-    for dir in dirs {
-        if !dir.as_os_str().is_empty() && !entries.contains(dir) {
-            entries.push(dir.clone());
-        }
-    }
-    if let Some(raw) = current {
-        for existing in std::env::split_paths(raw) {
-            if !existing.as_os_str().is_empty() && !entries.contains(&existing) {
-                entries.push(existing);
-            }
-        }
-    }
-    std::env::join_paths(entries).ok()
-}
-
-fn driver_command(driver: &Path, sysroot: &Path) -> Command {
+fn driver_command(driver: &Path, sysroot: &Path) -> io::Result<Command> {
     let mut cmd = Command::new(driver);
-    if host_profile().object_format == ObjectFormat::Coff {
-        let extra = [sysroot.join("bin"), sysroot.join("lib")];
-        if let Some(joined) = prepend_search_dirs(std::env::var_os("PATH").as_deref(), &extra) {
-            cmd.env("PATH", joined);
-        }
-    }
-    cmd
+    configure_driver_environment(&mut cmd, sysroot)?;
+    Ok(cmd)
 }
 
 fn run_driver_passthrough(effective_args: &[String], sysroot: &Path) -> ExitCode {
@@ -137,10 +131,11 @@ fn run_driver_passthrough(effective_args: &[String], sysroot: &Path) -> ExitCode
         eprintln!("hstn-rustc: sibling hstn-rustc-driver binary not found");
         return ExitCode::FAILURE;
     };
-    match driver_command(&driver, sysroot)
-        .args(&effective_args[1..])
-        .status()
-    {
+    let Ok(mut cmd) = driver_command(&driver, sysroot) else {
+        eprintln!("hstn-rustc: failed to configure driver environment");
+        return ExitCode::FAILURE;
+    };
+    match cmd.args(&effective_args[1..]).status() {
         Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
         Err(err) => {
             eprintln!("hstn-rustc: failed to launch hstn-rustc-driver: {err}");
@@ -203,7 +198,10 @@ fn run_cached_probe(effective_args: &[String], bundle: Digest, sysroot: &Path) -
         eprintln!("hstn-rustc: sibling hstn-rustc-driver binary not found");
         return ExitCode::FAILURE;
     };
-    let mut cmd = driver_command(&driver, sysroot);
+    let Ok(mut cmd) = driver_command(&driver, sysroot) else {
+        eprintln!("hstn-rustc: failed to configure driver environment");
+        return ExitCode::FAILURE;
+    };
     cmd.args(&effective_args[1..])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -246,7 +244,10 @@ fn run_driver_with_stdin(
         eprintln!("hstn-rustc: sibling hstn-rustc-driver binary not found");
         return ExitCode::FAILURE;
     };
-    let mut cmd = driver_command(&driver, sysroot);
+    let Ok(mut cmd) = driver_command(&driver, sysroot) else {
+        eprintln!("hstn-rustc: failed to configure driver environment");
+        return ExitCode::FAILURE;
+    };
     cmd.args(&effective_args[1..]);
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
@@ -285,45 +286,120 @@ fn rcgu_objects_for(job: &ParsedJob) -> Vec<PathBuf> {
     out
 }
 
+fn verify_destination_within_root(dest: &Path, root: &Path) -> io::Result<()> {
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut ancestor = dest;
+    while !ancestor.exists() {
+        let Some(parent) = ancestor.parent() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replay destination has no existing ancestor",
+            ));
+        };
+        ancestor = parent;
+    }
+    let canon_ancestor = fs::canonicalize(ancestor)?;
+    if !canon_ancestor.starts_with(&canon_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "replay destination escapes target root",
+        ));
+    }
+    Ok(())
+}
+
+struct PlannedOutput {
+    dest: PathBuf,
+    blob: Digest,
+    executable: bool,
+    is_text: bool,
+}
+
 fn replay_generation(
     store: &CasStore,
     digest_cache: &DigestCache,
     job: &ParsedJob,
     valid: &ValidatedGeneration,
 ) -> io::Result<()> {
-    let diag_bytes = store.read_blob(&valid.generation().diagnostics)?;
+    let generation = valid.generation();
+    let diag_bytes = store.read_blob(&generation.diagnostics)?;
     let doc: Value = serde_json::from_slice(&diag_bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let outputs = doc["outputs"]
         .as_array()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing outputs"))?;
+    let target_root = job.bindings.get(Root::Target).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing target root binding")
+    })?;
+    let allow_executable = job.is_linked || job.is_build_script;
 
+    let mut planned: Vec<PlannedOutput> = Vec::with_capacity(outputs.len());
     for item in outputs {
-        let root_u8 = item["root"].as_u64().unwrap_or(1) as u8;
+        let root_u8 = item["root"]
+            .as_u64()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing output root"))?
+            as u8;
         let root = Root::from_u8(root_u8)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad root"))?;
-        let raw_rel = item["rel"].as_str().unwrap_or_default();
+        if root != Root::Target {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "replay output root must be Target",
+            ));
+        }
+        let raw_rel = item["rel"]
+            .as_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing output rel"))?;
+        let blob_hex = item["blob"]
+            .as_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing output blob"))?;
+        let blob = Digest::from_hex(blob_hex)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let declared = generation
+            .body
+            .members
+            .iter()
+            .any(|m| m.name == raw_rel && m.digest == blob);
+        if !declared {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replay output not declared in generation members",
+            ));
+        }
+        let executable = item["executable"].as_bool().unwrap_or(false);
+        let is_text = item["text"].as_bool().unwrap_or(false);
+        if executable && (!allow_executable || is_text) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unexpected executable output in replay manifest",
+            ));
+        }
         let rel_str = restore_root_tokens(raw_rel, &job.bindings, &job.extra_filename);
         let rpath = RPath::from_utf8(root, &rel_str)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let dest = job.bindings.resolve(&rpath)?;
-        let blob_hex = item["blob"].as_str().unwrap_or_default();
-        let blob = Digest::from_hex(blob_hex)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let executable = item["executable"].as_bool().unwrap_or(false);
-        let is_text = item["text"].as_bool().unwrap_or(false);
-        if is_text {
-            let raw = store.read_blob(&blob)?;
+        verify_destination_within_root(&dest, target_root)?;
+        planned.push(PlannedOutput {
+            dest,
+            blob,
+            executable,
+            is_text,
+        });
+    }
+
+    for out in planned {
+        if out.is_text {
+            let raw = store.read_blob(&out.blob)?;
             let restored = restore_root_tokens(
                 &String::from_utf8_lossy(&raw),
                 &job.bindings,
                 &job.extra_filename,
             );
-            write_atomic(&dest, restored.as_bytes())?;
+            write_atomic(&out.dest, restored.as_bytes())?;
         } else {
-            let blob_path = store.blob_path(&blob);
-            install_new_inode_atomic(&blob_path, &dest, executable)?;
-            digest_cache.seed(&dest, blob);
+            let blob_path = store.blob_path(&out.blob);
+            install_new_inode_atomic(&blob_path, &out.dest, out.executable)?;
+            digest_cache.seed(&out.dest, out.blob);
         }
     }
 
@@ -342,21 +418,13 @@ fn replay_generation(
     Ok(())
 }
 
-fn extract_traced_ws_files(trace: &Value, job: &ParsedJob) -> BTreeMap<RPath, Digest> {
+fn extract_traced_ws_files(trace: &CompileTrace, job: &ParsedJob) -> BTreeMap<RPath, Digest> {
     let mut files = BTreeMap::new();
-    if let Some(entries) = trace["files"].as_array() {
-        for entry in entries {
-            let (Some(path_str), Some(hex)) = (entry[0].as_str(), entry[1].as_str()) else {
-                continue;
-            };
-            let Ok(digest) = Digest::from_hex(hex) else {
-                continue;
-            };
-            if let Some(rpath) = path_to_rpath(Path::new(path_str), &job.bindings)
-                && rpath.root() == Root::Ws
-            {
-                files.insert(rpath, digest);
-            }
+    for (path, digest) in &trace.files {
+        if let Some(rpath) = path_to_rpath(path, &job.bindings)
+            && rpath.root() == Root::Ws
+        {
+            files.insert(rpath, *digest);
         }
     }
     files
@@ -366,88 +434,61 @@ fn ingest_traced_compile(
     store: &CasStore,
     digest_cache: &DigestCache,
     job: &ParsedJob,
-    trace: &Value,
+    trace: &CompileTrace,
     stdout: &[u8],
     stderr: &[u8],
     session: Option<SessionId>,
-) -> io::Result<bool> {
+) -> io::Result<Option<Generation>> {
     let _gc_lease = store.shared_gc_lease()?;
 
-    let mut reads: Vec<Read> = Vec::new();
+    let mut reads: Vec<Read> = Vec::with_capacity(trace.files.len() + trace.absents.len() + trace.envs.len());
     let mut root_tainted: Vec<Root> = Vec::new();
 
-    if let Some(files) = trace["files"].as_array() {
-        for entry in files {
-            let Some(path_str) = entry[0].as_str() else {
-                return Ok(false);
-            };
-            let Some(hex) = entry[1].as_str() else {
-                return Ok(false);
-            };
-            let Ok(digest) = Digest::from_hex(hex) else {
-                return Ok(false);
-            };
-            let Some(rpath) = path_to_rpath(Path::new(path_str), &job.bindings) else {
-                return Ok(false);
-            };
-            reads.push(Read::File {
-                path: rpath,
-                digest,
-            });
+    for (path, digest) in &trace.files {
+        let Some(rpath) = path_to_rpath(path, &job.bindings) else {
+            return Ok(None);
+        };
+        reads.push(Read::File {
+            path: rpath,
+            digest: *digest,
+        });
+    }
+
+    for path in &trace.absents {
+        if let Some(rpath) = path_to_rpath(path, &job.bindings) {
+            reads.push(Read::Absent { path: rpath });
         }
     }
 
-    if let Some(absents) = trace["absents"].as_array() {
-        for entry in absents {
-            let Some(path_str) = entry.as_str() else {
-                continue;
-            };
-            if let Some(rpath) = path_to_rpath(Path::new(path_str), &job.bindings) {
-                reads.push(Read::Absent { path: rpath });
-            }
+    for (name, val) in &trace.envs {
+        let value = if name == "OUT_DIR"
+            && job.bindings.has_virtual_ws_root()
+            && val.is_some()
+            && let Some(raw_out) = std::env::var_os("OUT_DIR")
+        {
+            Some(job.bindings.normalize_env_digest("OUT_DIR", Path::new(&raw_out)))
+        } else {
+            *val
+        };
+        if matches!(
+            name.as_str(),
+            "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH" | "OUT_DIR"
+        ) && !root_tainted.contains(&Root::Ws)
+        {
+            root_tainted.push(Root::Ws);
         }
-    }
-
-    if let Some(envs) = trace["envs"].as_array() {
-        for entry in envs {
-            let Some(name) = entry[0].as_str() else {
-                continue;
-            };
-            let value = if name == "OUT_DIR"
-                && job.bindings.has_virtual_ws_root()
-                && entry[1].is_string()
-                && let Some(raw_out) = std::env::var_os("OUT_DIR")
-            {
-                Some(job.bindings.normalize_env_digest("OUT_DIR", Path::new(&raw_out)))
-            } else {
-                match entry[1].as_str() {
-                    Some(hex) => Some(
-                        Digest::from_hex(hex)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-                    ),
-                    None => None,
-                }
-            };
-            if matches!(
-                name,
-                "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH" | "OUT_DIR"
-            ) && !root_tainted.contains(&Root::Ws)
-            {
-                root_tainted.push(Root::Ws);
-            }
-            reads.push(Read::Env {
-                name: name.to_string(),
-                value,
-            });
-        }
+        reads.push(Read::Env {
+            name: name.clone(),
+            value,
+        });
     }
 
     let mut artifact_paths: Vec<PathBuf> = Vec::new();
     let Ok(stdout_str) = std::str::from_utf8(stdout) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Ok(stderr_str) = std::str::from_utf8(stderr) else {
-        return Ok(false);
+        return Ok(None);
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     for line in stderr_str
@@ -463,14 +504,10 @@ fn ingest_traced_compile(
             }
         }
     }
-    if let Some(outputs) = trace["outputs"].as_array() {
-        for entry in outputs {
-            if let Some(p) = entry.as_str() {
-                let abs = absolutize(&cwd, Path::new(p));
-                if abs.is_file() && !artifact_paths.contains(&abs) {
-                    artifact_paths.push(abs);
-                }
-            }
+    for path in &trace.outputs {
+        let abs = absolutize(&cwd, path);
+        if abs.is_file() && !artifact_paths.contains(&abs) {
+            artifact_paths.push(abs);
         }
     }
     if let Some(explicit) = &job.explicit_output
@@ -479,13 +516,15 @@ fn ingest_traced_compile(
     {
         artifact_paths.push(explicit.clone());
     }
-    for obj in rcgu_objects_for(job) {
-        if obj.is_file() && !artifact_paths.contains(&obj) {
-            artifact_paths.push(obj);
+    if job.emit_class != EmitClass::CheckMetadata {
+        for obj in rcgu_objects_for(job) {
+            if obj.is_file() && !artifact_paths.contains(&obj) {
+                artifact_paths.push(obj);
+            }
         }
     }
     if artifact_paths.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
 
     let root_bytes = collect_root_byte_variants(&job.bindings);
@@ -496,7 +535,7 @@ fn ingest_traced_compile(
 
     for abs in &artifact_paths {
         let Some(rpath) = path_to_rpath(abs, &job.bindings) else {
-            return Ok(false);
+            return Ok(None);
         };
         let is_dep_info = abs.extension().and_then(|e| e.to_str()) == Some("d");
         let executable = is_executable_file(abs);
@@ -505,13 +544,23 @@ fn ingest_traced_compile(
             let norm = replace_roots_with_tokens(&text, &job.bindings, &job.extra_filename);
             store.put_bytes(norm.as_bytes())?
         } else {
-            let (digest, tainted) = store.put_file_and_scan(abs, &root_bytes)?;
+            let before_stamp = file_stamp(abs).ok();
+            let inline_eligible = job.emit_class == EmitClass::CheckMetadata
+                && before_stamp.is_some_and(|s| s.size <= INLINE_RMETA_SCAN_CAP);
+            let (digest, tainted) = if inline_eligible {
+                let bytes = fs::read(abs)?;
+                store.put_bytes_and_scan(&bytes, &root_bytes)?
+            } else {
+                store.put_file_and_scan(abs, &root_bytes)?
+            };
             for root in tainted {
                 if !root_tainted.contains(&root) {
                     root_tainted.push(root);
                 }
             }
-            digest_cache.seed(abs, digest);
+            if let Some(before) = before_stamp {
+                digest_cache.seed_if_unchanged(abs, before, digest);
+            }
             digest
         };
         if primary_blob.is_none() && !is_dep_info {
@@ -538,7 +587,7 @@ fn ingest_traced_compile(
         }));
     }
 
-    if job.has_debuginfo && job.is_linked && !root_tainted.contains(&Root::Target) {
+    if job.debug_sharing == DebugSharing::PinTarget && !root_tainted.contains(&Root::Target) {
         root_tainted.push(Root::Target);
     }
     for root in root_tainted {
@@ -572,7 +621,7 @@ fn ingest_traced_compile(
         debug_roots,
     };
     store.publish_generation(&generation)?;
-    Ok(true)
+    Ok(Some(generation))
 }
 
 fn pump_lines_and_capture<R: IoRead, W: Write>(reader: R, mut out: W) -> Vec<u8> {
@@ -617,13 +666,34 @@ fn pump_chunks_and_capture<R: IoRead, W: Write>(mut reader: R, mut out: W) -> Ve
     captured
 }
 
+fn read_bounded_trace(path: &Path) -> io::Result<CompileTrace> {
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_TRACE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trace file exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_TRACE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_TRACE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trace file exceeds size limit",
+        ));
+    }
+    decode_trace(&bytes)
+}
+
 fn spawn_driver_traced(
     args: &[String],
     sysroot: &Path,
     trace_file: &Path,
 ) -> io::Result<(ExitCode, Vec<u8>, Vec<u8>, u64)> {
     let driver = driver_executable()?;
-    let mut child = driver_command(&driver, sysroot)
+    let mut child = driver_command(&driver, sysroot)?
         .args(&args[1..])
         .env(INTERNAL_TRACE_ENV, trace_file)
         .stdout(Stdio::piped())
@@ -659,7 +729,11 @@ fn build_script_exe_path(job: &ParsedJob) -> PathBuf {
 }
 
 fn choose_tail_threads(job: &ParsedJob, table: Option<&LeaseTable>) -> usize {
-    if job.has_explicit_threads || !job.is_workspace_crate || job.is_build_script {
+    if job.has_explicit_threads
+        || !job.is_workspace_crate
+        || job.is_build_script
+        || job.emit_class == EmitClass::CheckMetadata
+    {
         return 1;
     }
     if let Ok(raw) = std::env::var("HSTN_TAIL_THREADS")
@@ -692,8 +766,9 @@ fn run_shareable(
         return run_driver_passthrough(effective_args, sysroot);
     };
     let oracle = FsOracle::new(job.bindings.clone(), &store);
+    let remote = RemoteCas::from_env(&home);
 
-    match enter_singleflight(&store, job.probe_id, &oracle) {
+    match enter_singleflight_with_remote(&store, job.probe_id, &oracle, remote.as_ref()) {
         Ok(SingleflightOutcome::Replayed(valid)) => {
             if replay_generation(&store, digest_cache, job, &valid).is_ok() {
                 if job.is_build_script {
@@ -705,7 +780,7 @@ fn run_shareable(
             log_event(&format!("private {} replay-error", job.crate_name));
             run_driver_passthrough(effective_args, sysroot)
         }
-        Ok(SingleflightOutcome::Produce(_producer_guard)) => {
+        Ok(SingleflightOutcome::Produce(producer_guard)) => {
             let forked_base = job.incremental_dir.as_deref().and_then(|inc| {
                 hydrate_best_fork_session(&store, inc, job.unit_id, &job.bindings)
                     .ok()
@@ -731,7 +806,7 @@ fn run_shareable(
             };
             let predicted = rss_store
                 .as_ref()
-                .map(|r| r.load().predict(rss_key, 128 << 20))
+                .map(|r| r.predict(rss_key, 128 << 20))
                 .unwrap_or(128 << 20);
             let lease_table = LeaseTable::open(&home).ok();
             let tail_threads = choose_tail_threads(job, lease_table.as_ref());
@@ -766,13 +841,13 @@ fn run_shareable(
 
             match result {
                 Ok((code, stdout, stderr, max_rss)) => {
+                    let mut published_gen: Option<Generation> = None;
                     if code == ExitCode::SUCCESS {
                         if let Some(rss) = &rss_store {
                             let _ = rss.record(rss_key, max_rss);
                         }
-                        let parsed_trace: Option<Value> = fs::read(&trace_file)
-                            .ok()
-                            .and_then(|b| serde_json::from_slice(&b).ok());
+                        let parsed_trace: Option<CompileTrace> =
+                            read_bounded_trace(&trace_file).ok();
                         let new_session = job.incremental_dir.as_deref().and_then(|inc| {
                             let trace = parsed_trace.as_ref()?;
                             let ws_files = extract_traced_ws_files(trace, job);
@@ -791,7 +866,7 @@ fn run_shareable(
                         if forked_base.is_some() {
                             log_event(&format!("fork-hit {}", job.crate_name));
                         }
-                        let published = parsed_trace
+                        published_gen = parsed_trace
                             .as_ref()
                             .and_then(|trace| {
                                 ingest_traced_compile(
@@ -804,12 +879,12 @@ fn run_shareable(
                                     new_session,
                                 )
                                 .ok()
-                            })
-                            .unwrap_or(false);
+                                .flatten()
+                            });
                         if job.is_build_script {
                             let _ = buildscript::install_trampoline(&build_script_exe_path(job));
                         }
-                        if published {
+                        if published_gen.is_some() {
                             log_event(&format!("miss {}", job.crate_name));
                         } else {
                             log_event(&format!("private {} unshareable", job.crate_name));
@@ -818,6 +893,10 @@ fn run_shareable(
                         log_event(&format!("private {} error", job.crate_name));
                     }
                     let _ = fs::remove_file(&trace_file);
+                    drop(producer_guard);
+                    if let (Some(remote_cas), Some(gen_to_push)) = (remote.as_ref(), published_gen.as_ref()) {
+                        let _ = remote_cas.push_generation(&store, gen_to_push);
+                    }
                     code
                 }
                 Err(err) => {
@@ -901,9 +980,100 @@ mod tests {
         let b = PathBuf::from("sysroot-lib");
         let c = PathBuf::from("existing-dir");
         let existing = std::env::join_paths([b.clone(), c.clone()]).unwrap();
-        let joined = prepend_search_dirs(Some(existing.as_os_str()), &[a.clone(), b.clone()])
-            .unwrap();
+        let joined =
+            hstn_sys::prepend_env_search_dirs(Some(existing.as_os_str()), &[a.clone(), b.clone()])
+                .unwrap();
         let got: Vec<PathBuf> = std::env::split_paths(&joined).collect();
         assert_eq!(got, vec![a, b, c]);
+    }
+
+    #[test]
+    fn trace_binary_codec_round_trips_and_rejects_truncation() {
+        let sample = CompileTrace {
+            files: vec![(PathBuf::from("src/lib.rs"), Digest::hash_bytes(b"fn a() {}"))],
+            absents: vec![PathBuf::from("src/missing.rs")],
+            envs: vec![
+                ("FOO".into(), Some(Digest::hash_bytes(b"bar"))),
+                ("UNSET".into(), None),
+            ],
+            outputs: vec![PathBuf::from("target/debug/deps/libdemo.rmeta")],
+        };
+        let encoded = trace::encode_trace(&sample).unwrap();
+        let decoded = trace::decode_trace(&encoded).unwrap();
+        assert_eq!(decoded, sample);
+        assert!(trace::decode_trace(&encoded[..encoded.len() - 1]).is_err());
+        assert!(trace::decode_trace(b"BADMAGIC").is_err());
+    }
+
+    #[test]
+    fn replay_manifest_rejects_non_target_root_undeclared_blob_and_unexpected_exec() {
+        let dir = std::env::temp_dir().join(format!("hstn-replay-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        let tgt = dir.join("target");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&tgt).unwrap();
+
+        let store = CasStore::open(dir.join("home")).unwrap();
+        let digest_cache = DigestCache::open(&dir.join("home"));
+        let blob = store.put_bytes(b"rmeta").unwrap();
+        let undeclared = store.put_bytes(b"secret").unwrap();
+        let spans = store.put_bytes(b"").unwrap();
+        let bindings = hstn_runtime::RootBindings::new()
+            .with_root(Root::Ws, &ws)
+            .with_root(Root::Target, &tgt);
+        let oracle = FsOracle::new(bindings.clone(), &store);
+
+        let unit_id = hstn_core::UnitId(Digest::hash_bytes(b"u"));
+        let probe_id = hstn_core::ProbeId(Digest::hash_bytes(b"p"));
+        let job = ParsedJob {
+            crate_name: "demo".into(),
+            extra_filename: "".into(),
+            out_dir: tgt.clone(),
+            explicit_output: None,
+            incremental_dir: None,
+            unit_id,
+            probe_id,
+            bindings,
+            emit_class: EmitClass::CheckMetadata,
+            debug_sharing: DebugSharing::NotLinkedDebug,
+            has_debuginfo: false,
+            is_linked: false,
+            is_build_script: false,
+            is_proc_macro: false,
+            is_workspace_crate: true,
+            has_explicit_threads: false,
+            use_fast_linker: false,
+        };
+
+        let cases = [
+            json!({"stdout":"","stderr":"","outputs":[{"root":Root::Ws.as_u8(),"rel":"pwn.rs","blob":blob.to_hex(),"executable":false,"text":false}]}),
+            json!({"stdout":"","stderr":"","outputs":[{"root":Root::Target.as_u8(),"rel":"libdemo.rmeta","blob":undeclared.to_hex(),"executable":false,"text":false}]}),
+            json!({"stdout":"","stderr":"","outputs":[{"root":Root::Target.as_u8(),"rel":"libdemo.rmeta","blob":blob.to_hex(),"executable":true,"text":false}]}),
+        ];
+        for doc in cases {
+            let diag = store.put_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap();
+            let generation = Generation {
+                probe: probe_id,
+                reads: vec![],
+                interface: Interface { rmeta: blob },
+                body: Body {
+                    members: vec![ArchiveMember {
+                        name: "libdemo.rmeta".into(),
+                        digest: blob,
+                    }],
+                    spans,
+                    debug: vec![],
+                },
+                diagnostics: diag,
+                session: None,
+                debug_roots: vec![],
+            };
+            let valid = hstn_core::validate(generation, &oracle).unwrap();
+            assert!(replay_generation(&store, &digest_cache, &job, &valid).is_err());
+        }
+        assert!(!ws.join("pwn.rs").exists());
+        assert!(!tgt.join("libdemo.rmeta").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

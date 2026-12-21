@@ -1,6 +1,7 @@
 pub mod digest_cache;
 pub mod leases;
 pub mod oracle;
+pub mod remote;
 pub mod session;
 pub mod singleflight;
 pub mod store;
@@ -8,11 +9,15 @@ pub mod store;
 pub use digest_cache::DigestCache;
 pub use leases::{LeaseGuard, LeaseTable, RssStore, live_host_budget};
 pub use oracle::{FsOracle, RootBindings, hash_tree};
+pub use remote::{RemoteCas, RemoteConfig, RemoteEndpoint, RemoteHealth};
 pub use session::{
     SessionForkRecord, hydrate_best_fork_session, hydrate_fork_session_with_files,
     prune_incremental_sessions, snapshot_incremental_session,
 };
-pub use singleflight::{ProducerGuard, SingleflightOutcome, enter_singleflight, lookup_validated};
+pub use singleflight::{
+    ProducerGuard, SingleflightOutcome, enter_singleflight, enter_singleflight_with_remote,
+    lookup_validated,
+};
 pub use store::{
     CasStore, GcReport, IntegrityReport, StoreUsage, hash_file_streaming, scan_file_streaming,
 };
@@ -512,5 +517,215 @@ mod tests {
         assert_ne!(d2, d3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_cas_file_and_http_round_trip_singleflight_and_reject_corruption() {
+        use std::collections::HashMap;
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let dir = temp_dir("remote-cas");
+        let store_a = CasStore::open(dir.join("store-a")).unwrap();
+        let store_b = CasStore::open(dir.join("store-b")).unwrap();
+        let store_c = CasStore::open(dir.join("store-c")).unwrap();
+        let file_remote_dir = dir.join("file-remote");
+        fs::create_dir_all(&file_remote_dir).unwrap();
+
+        let blob = store_a.put_bytes(b"remote-rmeta-payload").unwrap();
+        let spans = store_a.put_bytes(b"").unwrap();
+        let diag = store_a.put_bytes(b"{\"stdout\":\"\",\"stderr\":\"\",\"outputs\":[]}").unwrap();
+        let unit = sample_unit("rem_crate", TargetKind::Lib).unit_id();
+        let probe = ProbeSpec {
+            bundle: Digest::hash_bytes(b"bundle"),
+            host: "test-host".into(),
+            linker_id: Digest::hash_bytes(b"no-link"),
+            unit_id: unit,
+            args: vec![ArgToken::literal("--crate-name"), ArgToken::literal("rem_crate")],
+            externs: ExternMap::default(),
+        }
+        .probe_id();
+        let generation = Generation {
+            probe,
+            reads: vec![],
+            interface: Interface { rmeta: blob },
+            body: Body {
+                members: vec![ArchiveMember {
+                    name: "librem_crate.rmeta".into(),
+                    digest: blob,
+                }],
+                spans,
+                debug: vec![],
+            },
+            diagnostics: diag,
+            session: Some(hstn_core::SessionId(Digest::hash_bytes(b"local-only"))),
+            debug_roots: vec![],
+        };
+        store_a.publish_generation(&generation).unwrap();
+
+        let file_url = format!("file://{}", file_remote_dir.display());
+        let file_cfg_rw = RemoteConfig::parse_url(&file_url, true, None).unwrap();
+        let file_remote_rw = RemoteCas::new(file_cfg_rw).with_local_home(&dir.join("store-a"));
+        file_remote_rw.push_generation(&store_a, &generation).unwrap();
+
+        let file_cfg_ro = RemoteConfig::parse_url(&file_url, false, None).unwrap();
+        let file_remote_ro = RemoteCas::new(file_cfg_ro).with_local_home(&dir.join("store-b"));
+        let oracle_b = FsOracle::new(RootBindings::new(), &store_b);
+        match enter_singleflight_with_remote(&store_b, probe, &oracle_b, Some(&file_remote_ro))
+            .unwrap()
+        {
+            SingleflightOutcome::Replayed(valid) => {
+                assert_eq!(valid.generation().probe, probe);
+                assert!(valid.generation().session.is_none());
+                assert_eq!(store_b.read_blob(&blob).unwrap(), b"remote-rmeta-payload");
+            }
+            SingleflightOutcome::Produce(_) => panic!("expected file:// remote CAS hit"),
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let db: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let corrupt_blob = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let db_srv = Arc::clone(&db);
+        let req_srv = Arc::clone(&req_count);
+        let stop_srv = Arc::clone(&stop);
+        let corrupt_srv = Arc::clone(&corrupt_blob);
+
+        listener.set_nonblocking(true).unwrap();
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p);
+                            }
+                            match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => break None,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        };
+                        let Some(end) = header_end else { continue };
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        let mut lines = head.split("\r\n");
+                        let first = lines.next().unwrap_or_default();
+                        let mut parts = first.split_whitespace();
+                        let method = parts.next().unwrap_or_default().to_string();
+                        let path = parts.next().unwrap_or_default().to_string();
+                        let mut cl = 0usize;
+                        let mut auth_ok = false;
+                        for l in lines {
+                            if let Some((k, v)) = l.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    cl = v.trim().parse().unwrap_or(0);
+                                }
+                                if k.eq_ignore_ascii_case("authorization")
+                                    && v.trim() == "Bearer secret-tok"
+                                {
+                                    auth_ok = true;
+                                }
+                            }
+                        }
+                        let mut body = buf[end + 4..].to_vec();
+                        while body.len() < cl {
+                            match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => body.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        body.truncate(cl);
+                        req_srv.fetch_add(1, Ordering::SeqCst);
+                        if !auth_ok {
+                            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            continue;
+                        }
+                        if method == "PUT" {
+                            db_srv.lock().unwrap().insert(path, body);
+                            let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        } else if method == "GET" {
+                            let val = db_srv.lock().unwrap().get(&path).cloned();
+                            match val {
+                                Some(mut bytes) => {
+                                    if corrupt_srv.load(Ordering::Relaxed) && path.contains("/v1/blobs/") {
+                                        bytes = b"poisoned-remote-bytes".to_vec();
+                                    }
+                                    let hdr = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        bytes.len()
+                                    );
+                                    let _ = stream.write_all(hdr.as_bytes());
+                                    let _ = stream.write_all(&bytes);
+                                }
+                                None => {
+                                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let http_url = format!("http://{addr}/houston");
+        let cfg_rw =
+            RemoteConfig::parse_url(&http_url, true, Some("secret-tok".into())).unwrap();
+        assert!(!format!("{cfg_rw:?}").contains("secret-tok"));
+        let remote_rw = RemoteCas::new(cfg_rw).with_local_home(&dir.join("store-a"));
+        assert_eq!(remote_rw.probe_health(), RemoteHealth::Reachable);
+        remote_rw.push_generation(&store_a, &generation).unwrap();
+
+        let cfg_ro =
+            RemoteConfig::parse_url(&http_url, false, Some("secret-tok".into())).unwrap();
+        let remote_ro = RemoteCas::new(cfg_ro).with_local_home(&dir.join("store-c"));
+        let oracle_c = FsOracle::new(RootBindings::new(), &store_c);
+        match enter_singleflight_with_remote(&store_c, probe, &oracle_c, Some(&remote_ro)).unwrap()
+        {
+            SingleflightOutcome::Replayed(valid) => {
+                assert_eq!(valid.generation().probe, probe);
+                assert_eq!(store_c.read_blob(&blob).unwrap(), b"remote-rmeta-payload");
+            }
+            SingleflightOutcome::Produce(_) => panic!("expected http:// remote CAS hit"),
+        }
+        assert!(store_c.verify_integrity().unwrap().corrupt_blobs.is_empty());
+
+        corrupt_blob.store(true, Ordering::SeqCst);
+        let store_d = CasStore::open(dir.join("store-d")).unwrap();
+        let oracle_d = FsOracle::new(RootBindings::new(), &store_d);
+        match enter_singleflight_with_remote(&store_d, probe, &oracle_d, Some(&remote_ro)).unwrap()
+        {
+            SingleflightOutcome::Produce(_) => {
+                assert!(!store_d.has_blob(&blob));
+            }
+            SingleflightOutcome::Replayed(_) => {
+                panic!("corrupted remote blob must NEVER be accepted");
+            }
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_config_rejects_injection_relative_file_and_untrusted_plaintext_token() {
+        assert!(RemoteConfig::parse_url_with_policy("file://relative/path", false, None, false).is_err());
+        assert!(RemoteConfig::parse_url_with_policy("http://127.0.0.1:8080/a\r\nX: y", false, None, false).is_err());
+        assert!(RemoteConfig::parse_url_with_policy("http://127.0.0.1:8080/a?q=1", false, None, false).is_err());
+        assert!(RemoteConfig::parse_url_with_policy("http://127.0.0.1:8080/../x", false, None, false).is_err());
+        assert!(RemoteConfig::parse_url_with_policy("http://127.0.0.1:8080", false, Some("bad\ntok".into()), false).is_err());
+        assert!(RemoteConfig::parse_url_with_policy("http://cache.example.com:8080", false, Some("tok".into()), false).is_err());
+        assert!(RemoteConfig::parse_url_with_policy("http://cache.example.com:8080", false, Some("tok".into()), true).is_ok());
+        assert!(RemoteConfig::parse_url_with_policy("http://127.0.0.1:8080", false, Some("tok".into()), false).is_ok());
     }
 }

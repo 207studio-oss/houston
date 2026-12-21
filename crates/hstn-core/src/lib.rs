@@ -22,7 +22,7 @@ pub use sched::{
 };
 pub use validate::{
     InputOracle, SessionForkCandidate, ValidatedGeneration, ValidationError, select_fork_base,
-    validate,
+    validate, validate_inputs,
 };
 
 #[cfg(test)]

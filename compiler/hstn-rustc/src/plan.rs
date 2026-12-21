@@ -20,6 +20,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--json",
     "--sysroot",
     "--remap-path-prefix",
+    "--remap-path-scope",
     "--env-set",
     "--color",
     "--explain",
@@ -48,6 +49,19 @@ const ROOT_TOKENS: &[(Root, &str, &str)] = &[
     (Root::Sysroot, "$HSTN_ROOT_SYSROOT", "$HSTN_ROOT_SYSROOT_ESC"),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmitClass {
+    CheckMetadata,
+    General,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugSharing {
+    NotLinkedDebug,
+    RemappedElf,
+    PinTarget,
+}
+
 #[derive(Clone, Debug)]
 pub struct ParsedJob {
     pub crate_name: String,
@@ -58,6 +72,8 @@ pub struct ParsedJob {
     pub unit_id: UnitId,
     pub probe_id: ProbeId,
     pub bindings: RootBindings,
+    pub emit_class: EmitClass,
+    pub debug_sharing: DebugSharing,
     pub has_debuginfo: bool,
     pub is_linked: bool,
     pub is_build_script: bool,
@@ -153,6 +169,8 @@ pub fn classify(
     let mut response_file = false;
     let mut stdin_input = false;
     let mut has_debuginfo = false;
+    let mut uses_split_debuginfo = false;
+    let mut has_explicit_remap_scope = false;
     let mut has_explicit_threads = false;
     let mut has_explicit_linker_override = false;
     let mut extern_pairs: Vec<(String, PathBuf)> = Vec::new();
@@ -187,6 +205,11 @@ pub fn classify(
             i += 1;
             continue;
         }
+        if a == "-g" {
+            has_debuginfo = true;
+            i += 1;
+            continue;
+        }
         if let Some(v) = flag_value(compiler_args, &mut i, "--crate-name") {
             crate_name = v.to_string();
         } else if let Some(v) = flag_value(compiler_args, &mut i, "--crate-type") {
@@ -204,6 +227,8 @@ pub fn classify(
             explicit_output = Some(PathBuf::from(v));
         } else if let Some(v) = flag_value(compiler_args, &mut i, "--target") {
             target_triple = v.to_string();
+        } else if flag_value(compiler_args, &mut i, "--remap-path-scope").is_some() {
+            has_explicit_remap_scope = true;
         } else if flag_value(compiler_args, &mut i, "--jobs-frontend").is_some() {
             has_explicit_threads = true;
         } else if let Some(v) = flag_value(compiler_args, &mut i, "--cfg") {
@@ -261,6 +286,9 @@ pub fn classify(
                 }
                 "debuginfo" => {
                     has_debuginfo = !matches!(val, "" | "0" | "none" | "false" | "n" | "no" | "off");
+                }
+                "split-debuginfo" => {
+                    uses_split_debuginfo = !matches!(val, "" | "off");
                 }
                 _ => {}
             }
@@ -425,7 +453,37 @@ pub fn classify(
         target_kind == TargetKind::BuildScript && demanded.contains(&CrateType::Bin) && emits_link;
     let is_proc_macro = demanded.contains(&CrateType::ProcMacro);
 
+    let emit_class = if !emit_kinds.is_empty()
+        && emit_kinds.iter().any(|e| e == "metadata")
+        && emit_kinds.iter().all(|e| e == "metadata" || e == "dep-info")
+        && !is_build_script
+        && !is_proc_macro
+        && resolved_explicit.is_none()
+        && resolved_incremental.is_none()
+    {
+        EmitClass::CheckMetadata
+    } else {
+        EmitClass::General
+    };
+
     let profile = host_profile();
+    let uses_compressed_debug = link_args
+        .iter()
+        .any(|a| a.contains("compress-debug-sections"));
+    let debug_sharing = if !has_debuginfo || !is_linked {
+        DebugSharing::NotLinkedDebug
+    } else if profile.object_format == ObjectFormat::Elf
+        && target_triple.contains("linux")
+        && resolved_incremental.is_none()
+        && !uses_split_debuginfo
+        && !uses_compressed_debug
+        && !has_explicit_remap_scope
+    {
+        DebugSharing::RemappedElf
+    } else {
+        DebugSharing::PinTarget
+    };
+
     let want_fast_linker = std::env::var_os("HSTN_FAST_LINKER").is_some_and(|v| v == "1");
     let use_fast_linker = is_linked
         && want_fast_linker
@@ -469,14 +527,19 @@ pub fn classify(
     let unit_id = unit_spec.unit_id();
 
     let mut norm_args = normalize_args(compiler_args, &cwd, &bindings);
-    if has_debuginfo
-        && is_linked
-        && let Some(target_digest) = bindings.root_value_digest(Root::Target)
-    {
-        norm_args.push(ArgToken::literal(&format!(
-            "hstn-linked-debug-target={}",
-            target_digest.to_hex()
-        )));
+    match debug_sharing {
+        DebugSharing::PinTarget => {
+            if let Some(target_digest) = bindings.root_value_digest(Root::Target) {
+                norm_args.push(ArgToken::literal(&format!(
+                    "hstn-linked-debug-target={}",
+                    target_digest.to_hex()
+                )));
+            }
+        }
+        DebugSharing::RemappedElf => {
+            norm_args.push(ArgToken::literal("hstn-debug-sharing=remapped-elf-v1"));
+        }
+        DebugSharing::NotLinkedDebug => {}
     }
     let probe_spec = ProbeSpec {
         bundle,
@@ -497,6 +560,8 @@ pub fn classify(
         unit_id,
         probe_id,
         bindings,
+        emit_class,
+        debug_sharing,
         has_debuginfo,
         is_linked,
         is_build_script,
@@ -1053,6 +1118,9 @@ pub fn prepare_compile_args(
         ));
     }
     if job.incremental_dir.is_none() {
+        if job.debug_sharing == DebugSharing::RemappedElf {
+            out.push("--remap-path-scope=debuginfo,object".to_string());
+        }
         if let Some(target) = job.bindings.get(Root::Target) {
             for prefix in native_root_variants(target) {
                 out.push(format!("--remap-path-prefix={prefix}=/hstn-root-target"));
@@ -1324,7 +1392,7 @@ mod tests {
         let id2 = compute_linker_id(&ctx2).unwrap();
         assert_ne!(id1, id2, "PATH linker switch must change linker_id");
 
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(std::time::Duration::from_millis(25));
         fs::write(&l1, b"linker-v1-modified").unwrap();
         let id1_mod = compute_linker_id(&ctx1).unwrap();
         assert_ne!(id1, id1_mod, "in-place linker replacement must change linker_id");
@@ -1336,7 +1404,7 @@ mod tests {
             ..ctx1
         };
         let b1 = compute_linker_id(&bundle_ctx).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(std::time::Duration::from_millis(25));
         fs::write(&archive, b"archive-v2").unwrap();
         let b2 = compute_linker_id(&bundle_ctx).unwrap();
         assert_ne!(b1, b2, "mutated native static archive must change linker_id");
@@ -1346,6 +1414,62 @@ mod tests {
             ..ctx1
         };
         assert_eq!(compute_linker_id(&unresolved_ctx), Err("unresolved-linker"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_class_and_debug_sharing_classify_conservatively() {
+        let dir = std::env::temp_dir().join(format!("hstn-plan-emit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = DigestCache::open(&dir.join("store"));
+        let bundle = Digest::hash_bytes(b"bundle");
+
+        let check_args: Vec<String> = [
+            "hstn-rustc",
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata",
+            "src/lib.rs",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        match classify(&check_args, bundle, &dir, &cache) {
+            CompilePlan::Shareable(job) => {
+                assert_eq!(job.emit_class, EmitClass::CheckMetadata);
+                assert_eq!(job.debug_sharing, DebugSharing::NotLinkedDebug);
+            }
+            other => panic!("expected shareable check metadata job, got {other:?}"),
+        }
+
+        let link_args: Vec<String> = [
+            "hstn-rustc",
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link",
+            "-C",
+            "debuginfo=2",
+            "src/main.rs",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        if let CompilePlan::Shareable(job) = classify(&link_args, bundle, &dir, &cache) {
+            assert_eq!(job.emit_class, EmitClass::General);
+            if host_profile().object_format == ObjectFormat::Elf {
+                assert_eq!(job.debug_sharing, DebugSharing::RemappedElf);
+                let prepared = prepare_compile_args(&link_args, &job, "/hstn-root-ws", 1);
+                assert!(prepared.iter().any(|a| a == "--remap-path-scope=debuginfo,object"));
+            } else {
+                assert_eq!(job.debug_sharing, DebugSharing::PinTarget);
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

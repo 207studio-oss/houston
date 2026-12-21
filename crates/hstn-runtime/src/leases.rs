@@ -1,19 +1,23 @@
 use std::fs;
-use std::io;
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use hstn_core::{
-    AdmissionDecision, AdmissionRequest, Budget, Digest, Lease, Phase, RssKey, RssPredictor,
-    UnitId, Warmth, evaluate_admission,
+    AdmissionDecision, AdmissionRequest, Budget, CanonicalHasher, Digest, Lease, Phase, RssKey,
+    RssPredictor, UnitId, WaitReason, Warmth, evaluate_admission,
 };
 use hstn_sys::{FileLock, memory_snapshot, write_atomic};
-use serde_json::{Value, json};
 
 const DEFAULT_HEADROOM_BYTES: u64 = 2 << 30;
 const DEFAULT_SWAP_CEILING_BYTES: u64 = 4 << 30;
+const LEASE_MAGIC: &[u8; 4] = b"HLSE";
+const LEASE_VERSION: u8 = 1;
+const RSS_MAGIC: &[u8; 4] = b"HRSS";
+const RSS_VERSION: u32 = 1;
+const RSS_RECORD_LEN: usize = 16;
 
 pub struct LeaseGuard {
     lock: Option<FileLock>,
@@ -37,18 +41,27 @@ impl Drop for LeaseGuard {
 #[derive(Clone, Debug)]
 pub struct LeaseTable {
     dir: PathBuf,
+    active_dir: PathBuf,
 }
 
 impl LeaseTable {
     pub fn open(root: &Path) -> io::Result<Self> {
         let dir = root.join("leases");
-        fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        let active_dir = dir.join("active");
+        if !active_dir.is_dir() {
+            fs::create_dir_all(&active_dir)?;
+        }
+        Ok(Self { dir, active_dir })
     }
 
     pub fn active_leases(&self) -> io::Result<Vec<Lease>> {
+        let _coord = FileLock::acquire_exclusive(&self.coord_lock_path())?;
+        self.active_leases_locked()
+    }
+
+    fn active_leases_locked(&self) -> io::Result<Vec<Lease>> {
         let mut active = Vec::new();
-        let Ok(rd) = fs::read_dir(&self.dir) else {
+        let Ok(rd) = fs::read_dir(&self.active_dir) else {
             return Ok(active);
         };
         for entry in rd.filter_map(Result::ok) {
@@ -64,7 +77,7 @@ impl LeaseTable {
                 continue;
             }
             if let Ok(bytes) = fs::read(&path)
-                && let Some(lease) = decode_lease_json(&bytes)
+                && let Some(lease) = decode_lease_bin(&bytes)
             {
                 active.push(lease);
             }
@@ -84,7 +97,7 @@ impl LeaseTable {
         budget: &Budget,
     ) -> io::Result<Result<(LeaseGuard, AdmissionDecision), AdmissionDecision>> {
         let _coord = FileLock::acquire_exclusive(&self.coord_lock_path())?;
-        let active = self.active_leases()?;
+        let active = self.active_leases_locked()?;
         let decision = evaluate_admission(budget, &active, req);
         match decision {
             AdmissionDecision::Admit | AdmissionDecision::AdmitOversizedSolo => {
@@ -119,12 +132,15 @@ impl LeaseTable {
         timeout: Option<Duration>,
     ) -> io::Result<(LeaseGuard, AdmissionDecision, Duration)> {
         let started = Instant::now();
+        let mut backoff_ms = 2u64;
+        let max_ms = poll_interval.as_millis().max(2) as u64;
         loop {
             let budget = budget_fn()?;
             match self.try_admit(req, &budget)? {
                 Ok((guard, decision)) => return Ok((guard, decision, started.elapsed())),
-                Err(_) => {
+                Err(decision) => {
                     if timeout.is_some_and(|limit| started.elapsed() >= limit) {
+                        let _coord = FileLock::acquire_exclusive(&self.coord_lock_path())?;
                         let lease = Lease {
                             unit: req.unit,
                             package_family: req.package_family.clone(),
@@ -135,7 +151,15 @@ impl LeaseTable {
                         let guard = self.create_lease_file(lease)?;
                         return Ok((guard, AdmissionDecision::AdmitOversizedSolo, started.elapsed()));
                     }
-                    thread::sleep(poll_interval);
+                    let wait = match decision {
+                        AdmissionDecision::Wait(WaitReason::CpuSlotsFull) => {
+                            let d = Duration::from_millis(backoff_ms.min(max_ms));
+                            backoff_ms = (backoff_ms * 2).min(max_ms);
+                            d
+                        }
+                        _ => poll_interval,
+                    };
+                    thread::sleep(wait);
                 }
             }
         }
@@ -149,11 +173,14 @@ impl LeaseTable {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = self
-            .dir
+            .active_dir
             .join(format!("active-{}-{id}.lease", std::process::id()));
-        let payload = encode_lease_json(&lease);
-        fs::write(&path, payload)?;
+        let payload = encode_lease_bin(&lease);
         let lock = FileLock::acquire_exclusive(&path)?;
+        let mut f = lock.file();
+        f.set_len(0)?;
+        f.rewind()?;
+        f.write_all(&payload)?;
         Ok(LeaseGuard {
             lock: Some(lock),
             path,
@@ -173,55 +200,71 @@ pub fn live_host_budget() -> io::Result<Budget> {
         available_bytes: snap.available_bytes,
         headroom_bytes: DEFAULT_HEADROOM_BYTES.min(snap.total_bytes / 4),
         swap_used_bytes: snap.swap_used_bytes,
-        swap_ceiling_bytes: (snap.total_bytes / 2).max(DEFAULT_SWAP_CEILING_BYTES),
+        swap_ceiling_bytes: (snap.total_bytes.saturating_mul(3) / 4).max(DEFAULT_SWAP_CEILING_BYTES),
         pressure: snap.pressure,
         cpu_slots,
     })
 }
 
 pub struct RssStore {
-    path: PathBuf,
-    lock_path: PathBuf,
+    dir: PathBuf,
 }
 
 impl RssStore {
     pub fn open(root: &Path) -> io::Result<Self> {
-        fs::create_dir_all(root.join("leases"))?;
-        Ok(Self {
-            path: root.join("rss-peaks.json"),
-            lock_path: root.join("leases").join("rss-peaks.lock"),
-        })
+        let dir = root.join("rss").join("v1");
+        if !dir.is_dir() {
+            fs::create_dir_all(&dir)?;
+        }
+        Ok(Self { dir })
+    }
+
+    pub fn predict(&self, key: RssKey, default_bytes: u64) -> u64 {
+        let path = self.record_path(key);
+        fs::read(&path)
+            .ok()
+            .and_then(|b| decode_rss_record_with_key(&b))
+            .filter(|&(decoded_key, v)| decoded_key == key && v > 0)
+            .map(|(_, v)| v)
+            .unwrap_or(default_bytes)
     }
 
     pub fn load(&self) -> RssPredictor {
         let mut pred = RssPredictor::default();
-        let Ok(bytes) = fs::read(&self.path) else {
+        let Ok(buckets) = fs::read_dir(&self.dir) else {
             return pred;
         };
-        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
-            return pred;
-        };
-        for (k, v) in map {
-            if let Some(key) = parse_rss_key(&k)
-                && let Some(bytes) = v.as_u64()
-            {
-                pred.record(key, bytes);
+        for bucket in buckets.filter_map(Result::ok) {
+            let Ok(entries) = fs::read_dir(bucket.path()) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("rss") {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&p)
+                    && let Some((key, val)) = decode_rss_record_with_key(&bytes)
+                {
+                    pred.record(key, val);
+                }
             }
         }
         pred
     }
 
     pub fn record(&self, key: RssKey, observed_bytes: u64) -> io::Result<u64> {
-        let _lock = FileLock::acquire_exclusive(&self.lock_path)?;
-        let mut raw = match fs::read(&self.path)
+        if observed_bytes == 0 {
+            return Ok(self.predict(key, 0));
+        }
+        let path = self.record_path(key);
+        let lock_path = self.shard_lock_path(key);
+        let _lock = FileLock::acquire_exclusive(&lock_path)?;
+        let prev_val = fs::read(&path)
             .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        {
-            Some(Value::Object(m)) => m,
-            _ => serde_json::Map::new(),
-        };
-        let key_str = format_rss_key(key);
-        let prev_val = raw.get(&key_str).and_then(Value::as_u64);
+            .and_then(|b| decode_rss_record_with_key(&b))
+            .filter(|&(decoded_key, v)| decoded_key == key && v > 0)
+            .map(|(_, v)| v);
         let mut pred = RssPredictor::default();
         if let Some(prev) = prev_val {
             pred.record(key, prev);
@@ -229,92 +272,155 @@ impl RssStore {
         pred.record(key, observed_bytes);
         let updated = pred.predict(key, observed_bytes);
         if let Some(prev) = prev_val
-            && updated <= prev.saturating_add(prev / 10)
+            && updated.abs_diff(prev) <= prev / 10
         {
             return Ok(prev);
         }
-        raw.insert(key_str, json!(updated));
-        let encoded = serde_json::to_vec_pretty(&Value::Object(raw))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_atomic(&self.path, &encoded)?;
+        write_atomic(&path, &encode_rss_record(key, updated))?;
         Ok(updated)
     }
 
     pub fn entry_count(&self) -> usize {
-        fs::read(&self.path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v.as_object().map(|m| m.len()))
-            .unwrap_or(0)
+        let mut count = 0usize;
+        let Ok(buckets) = fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        for bucket in buckets.filter_map(Result::ok) {
+            let Ok(entries) = fs::read_dir(bucket.path()) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                if entry.path().extension().and_then(|e| e.to_str()) == Some("rss") {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn key_hex(&self, key: RssKey) -> String {
+        let mut h = CanonicalHasher::new("hstn.rss.v1");
+        h.digest(&key.unit.0);
+        h.u8(key.phase as u8);
+        match key.warmth {
+            Warmth::Cold => {
+                h.u8(0);
+            }
+            Warmth::Warm { dirty_cgu_bucket } => {
+                h.u8(1).u8(dirty_cgu_bucket);
+            }
+        }
+        h.finalize().to_hex()
+    }
+
+    fn record_path(&self, key: RssKey) -> PathBuf {
+        let hex = self.key_hex(key);
+        self.dir.join(&hex[..2]).join(format!("{hex}.rss"))
+    }
+
+    fn shard_lock_path(&self, key: RssKey) -> PathBuf {
+        let hex = self.key_hex(key);
+        self.dir.join(&hex[..2]).join("shard.lock")
     }
 }
 
-fn encode_lease_json(lease: &Lease) -> Vec<u8> {
-    serde_json::to_vec(&json!({
-        "unit": lease.unit.0.to_hex(),
-        "family": lease.package_family,
-        "phase": lease.phase as u8,
-        "bytes": lease.bytes,
-        "threads": lease.threads.max(1),
-    }))
-    .unwrap_or_default()
+fn encode_lease_bin(lease: &Lease) -> Vec<u8> {
+    let fam = lease.package_family.as_bytes();
+    let mut out = Vec::with_capacity(4 + 1 + 32 + 1 + 8 + 4 + 4 + fam.len());
+    out.extend_from_slice(LEASE_MAGIC);
+    out.push(LEASE_VERSION);
+    out.extend_from_slice(lease.unit.0.as_bytes());
+    out.push(lease.phase as u8);
+    out.extend_from_slice(&lease.bytes.to_le_bytes());
+    out.extend_from_slice(&(lease.threads.max(1) as u32).to_le_bytes());
+    out.extend_from_slice(&(fam.len() as u32).to_le_bytes());
+    out.extend_from_slice(fam);
+    out
 }
 
-fn decode_lease_json(bytes: &[u8]) -> Option<Lease> {
-    let v: Value = serde_json::from_slice(bytes).ok()?;
-    let unit = UnitId(Digest::from_hex(v["unit"].as_str()?).ok()?);
-    let package_family = v["family"].as_str()?.to_string();
-    let phase = match v["phase"].as_u64()? {
+fn decode_lease_bin(bytes: &[u8]) -> Option<Lease> {
+    if bytes.len() < 54 || &bytes[0..4] != LEASE_MAGIC || bytes[4] != LEASE_VERSION {
+        return None;
+    }
+    let unit_bytes: [u8; 32] = bytes[5..37].try_into().ok()?;
+    let phase = match bytes[37] {
         0 => Phase::Front,
         1 => Phase::Back,
         2 => Phase::Link,
         _ => return None,
     };
-    let bytes = v["bytes"].as_u64()?;
-    let threads = v["threads"].as_u64().unwrap_or(1).max(1) as usize;
+    let mem_bytes = u64::from_le_bytes(bytes[38..46].try_into().ok()?);
+    let threads = u32::from_le_bytes(bytes[46..50].try_into().ok()?).max(1) as usize;
+    let fam_len = u32::from_le_bytes(bytes[50..54].try_into().ok()?) as usize;
+    if bytes.len() != 54 + fam_len {
+        return None;
+    }
+    let package_family = std::str::from_utf8(&bytes[54..]).ok()?.to_string();
     Some(Lease {
-        unit,
+        unit: UnitId(Digest::from_bytes(unit_bytes)),
         package_family,
         phase,
-        bytes,
+        bytes: mem_bytes,
         threads,
     })
 }
 
-fn format_rss_key(key: RssKey) -> String {
-    let phase = match key.phase {
-        Phase::Front => "front",
-        Phase::Back => "back",
-        Phase::Link => "link",
-    };
-    let warmth = match key.warmth {
-        Warmth::Cold => "cold".to_string(),
-        Warmth::Warm { dirty_cgu_bucket } => format!("warm:{dirty_cgu_bucket}"),
-    };
-    format!("{}:{phase}:{warmth}", key.unit.0.to_hex())
+fn encode_rss_record(key: RssKey, bytes: u64) -> [u8; RSS_RECORD_LEN + 35] {
+    let mut buf = [0u8; RSS_RECORD_LEN + 35];
+    buf[0..4].copy_from_slice(RSS_MAGIC);
+    buf[4..8].copy_from_slice(&RSS_VERSION.to_le_bytes());
+    buf[8..16].copy_from_slice(&bytes.to_le_bytes());
+    buf[16..48].copy_from_slice(key.unit.0.as_bytes());
+    buf[48] = key.phase as u8;
+    match key.warmth {
+        Warmth::Cold => {
+            buf[49] = 0;
+            buf[50] = 0;
+        }
+        Warmth::Warm { dirty_cgu_bucket } => {
+            buf[49] = 1;
+            buf[50] = dirty_cgu_bucket;
+        }
+    }
+    buf
 }
 
-fn parse_rss_key(s: &str) -> Option<RssKey> {
-    let mut parts = s.splitn(3, ':');
-    let unit = UnitId(Digest::from_hex(parts.next()?).ok()?);
-    let phase = match parts.next()? {
-        "front" => Phase::Front,
-        "back" => Phase::Back,
-        "link" => Phase::Link,
+fn decode_rss_record(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < RSS_RECORD_LEN || &bytes[0..4] != RSS_MAGIC {
+        return None;
+    }
+    let ver = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if ver != RSS_VERSION {
+        return None;
+    }
+    Some(u64::from_le_bytes(bytes[8..16].try_into().ok()?))
+}
+
+fn decode_rss_record_with_key(bytes: &[u8]) -> Option<(RssKey, u64)> {
+    let val = decode_rss_record(bytes)?;
+    if bytes.len() != RSS_RECORD_LEN + 35 {
+        return None;
+    }
+    let unit_bytes: [u8; 32] = bytes[16..48].try_into().ok()?;
+    let phase = match bytes[48] {
+        0 => Phase::Front,
+        1 => Phase::Back,
+        2 => Phase::Link,
         _ => return None,
     };
-    let warmth = match parts.next()? {
-        "cold" => Warmth::Cold,
-        rest => {
-            let bucket = rest.strip_prefix("warm:")?.parse::<u8>().ok()?;
-            Warmth::Warm {
-                dirty_cgu_bucket: bucket,
-            }
-        }
+    let warmth = match bytes[49] {
+        0 => Warmth::Cold,
+        1 => Warmth::Warm {
+            dirty_cgu_bucket: bytes[50],
+        },
+        _ => return None,
     };
-    Some(RssKey {
-        unit,
-        phase,
-        warmth,
-    })
+    Some((
+        RssKey {
+            unit: UnitId(Digest::from_bytes(unit_bytes)),
+            phase,
+            warmth,
+        },
+        val,
+    ))
 }

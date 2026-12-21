@@ -14,7 +14,9 @@ pub use memory::{
     MemorySnapshot, memory_snapshot, parse_cgroup_limit, parse_linux_meminfo, parse_linux_psi,
 };
 pub use platform::{DebugFormat, HostProfile, ObjectFormat, PinnedLinker, host_profile};
-pub use process::{ChildResult, wait_with_maxrss};
+pub use process::{
+    ChildResult, configure_driver_environment, prepend_env_search_dirs, wait_with_maxrss,
+};
 
 #[cfg(test)]
 mod tests {
