@@ -1,0 +1,32 @@
+name: Design / Feature RFC
+description: Agree on a change before opening a pull request
+labels: ["rfc"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem & Motivation
+      description: What bottleneck, soundness gap, or missing capability does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Data Shape & Boundary Design
+      description: Specify exact types, state ownership, OS boundaries (Linux/macOS/Windows), and zero-fallback invariants.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification Plan
+      description: How will observational equivalence against stock rustc and input-mutation regressions be tested?
+    validations:
+      required: true
+  - type: textarea
+    id: benchmarks
+    attributes:
+      label: Expected Impact & Benchmark Command
+      description: If claiming speed, memory, or storage improvements, name the exact benchmark command and target metric.
+    validations:
+      required: false

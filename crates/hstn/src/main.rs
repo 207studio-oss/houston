@@ -1,0 +1,365 @@
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+use hstn_runtime::{CasStore, RssStore, live_host_budget};
+use hstn_sys::{host_profile, memory_snapshot, wait_with_maxrss};
+
+const DEFAULT_CAP_BYTES: u64 = 8 << 30;
+
+fn hstn_home() -> PathBuf {
+    if let Some(v) = std::env::var_os("HSTN_HOME")
+        && !v.is_empty()
+    {
+        return PathBuf::from(v);
+    }
+    let base = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join(".cache").join("hstn")
+}
+
+fn cargo_config_path() -> Option<PathBuf> {
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        })?;
+    for name in ["config.toml", "config"] {
+        let candidate = cargo_home.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: &[(&str, u64)] = &[
+        ("GiB", 1 << 30),
+        ("MiB", 1 << 20),
+        ("KiB", 1 << 10),
+    ];
+    for &(unit, scale) in UNITS {
+        if bytes >= scale {
+            return format!("{:.1} {unit}", bytes as f64 / scale as f64);
+        }
+    }
+    format!("{bytes} B")
+}
+
+fn parse_size(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let num: f64 = s[..split].parse().ok()?;
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    let mult: u64 = match s[split..].trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1 << 10,
+        "m" | "mb" | "mib" => 1 << 20,
+        "g" | "gb" | "gib" => 1 << 30,
+        _ => return None,
+    };
+    Some((num * mult as f64) as u64)
+}
+
+fn configured_cap() -> u64 {
+    std::env::var("HSTN_CAP")
+        .ok()
+        .and_then(|v| parse_size(&v))
+        .unwrap_or(DEFAULT_CAP_BYTES)
+}
+
+fn cmd_status(home: &Path) -> io::Result<()> {
+    let store = CasStore::open(home.to_path_buf())?;
+    let usage = store.usage()?;
+    let profile = host_profile();
+    let snap = memory_snapshot()?;
+    let rss = RssStore::open(home)?;
+
+    println!("houston (hstn) {}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "host: {}-{} · object={:?} · debug={:?} · linker={:?}",
+        profile.os, profile.arch, profile.object_format, profile.debug_format, profile.linker
+    );
+    println!("home: {}", home.display());
+    println!(
+        "memory: {} available / {} total · swap {} · pressure {:?}",
+        human_bytes(snap.available_bytes),
+        human_bytes(snap.total_bytes),
+        human_bytes(snap.swap_used_bytes),
+        snap.pressure
+    );
+    println!(
+        "store: {} in {} blobs, {} generations, {} sessions, {} views · cap {}",
+        human_bytes(usage.blob_bytes),
+        usage.blob_count,
+        usage.generation_count,
+        usage.session_count,
+        usage.view_count,
+        human_bytes(configured_cap())
+    );
+    println!("rss peaks tracked: {}", rss.entry_count());
+    Ok(())
+}
+
+fn cmd_du(home: &Path) -> io::Result<()> {
+    let store = CasStore::open(home.to_path_buf())?;
+    let usage = store.usage()?;
+    println!(
+        "store: {} in {} blobs, {} generations, {} sessions, {} views · cap {}",
+        human_bytes(usage.blob_bytes),
+        usage.blob_count,
+        usage.generation_count,
+        usage.session_count,
+        usage.view_count,
+        human_bytes(configured_cap())
+    );
+    Ok(())
+}
+
+fn cmd_gc(home: &Path, args: &[OsString]) -> io::Result<()> {
+    let mut cap = configured_cap();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--cap" {
+            let Some(val) = args.get(i + 1).and_then(|v| v.to_str()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--cap requires a byte size (e.g. 8G)",
+                ));
+            };
+            cap = parse_size(val).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid --cap: {val}"))
+            })?;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    let store = CasStore::open(home.to_path_buf())?;
+    let report = store.gc(cap, &[])?;
+    println!(
+        "hstn gc: {} -> {} · {} generations, {} blobs removed · cap {}",
+        human_bytes(report.bytes_before),
+        human_bytes(report.bytes_after),
+        report.removed_generations,
+        report.removed_blobs,
+        human_bytes(cap)
+    );
+    Ok(())
+}
+
+fn cmd_verify(home: &Path) -> io::Result<ExitCode> {
+    let store = CasStore::open(home.to_path_buf())?;
+    let report = store.verify_integrity()?;
+    println!(
+        "hstn verify: {} blobs ({} corrupt), {} generations ({} corrupt)",
+        report.checked_blobs,
+        report.corrupt_blobs.len(),
+        report.checked_generations,
+        report.corrupt_generations.len()
+    );
+    for digest in &report.corrupt_blobs {
+        eprintln!("hstn verify: corrupt blob {digest}");
+    }
+    for path in &report.corrupt_generations {
+        eprintln!("hstn verify: corrupt generation {}", path.display());
+    }
+    if report.corrupt_blobs.is_empty() && report.corrupt_generations.is_empty() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
+    }
+}
+
+fn cmd_doctor(home: &Path) -> io::Result<()> {
+    let store = CasStore::open(home.to_path_buf())?;
+    let profile = host_profile();
+    let budget = live_host_budget()?;
+    let usage = store.usage()?;
+    let rss = RssStore::open(home)?;
+
+    println!("hstn doctor");
+    println!(
+        "  platform: {}-{} ({:?}, {:?}, {:?})",
+        profile.os, profile.arch, profile.object_format, profile.debug_format, profile.linker
+    );
+    println!(
+        "  budget: effective_limit={} available={} cpu_slots={} pressure={:?}",
+        human_bytes(budget.effective_limit()),
+        human_bytes(budget.available_bytes),
+        budget.cpu_slots,
+        budget.pressure
+    );
+    println!(
+        "  store: {} ({} blobs, {} generations, {} tracked rss keys)",
+        human_bytes(usage.blob_bytes),
+        usage.blob_count,
+        usage.generation_count,
+        rss.entry_count()
+    );
+
+    if let Some(cfg) = cargo_config_path()
+        && let Ok(text) = fs::read_to_string(&cfg)
+    {
+        let mut warned = false;
+        if text.contains("line-tables-only") {
+            warned = true;
+            println!(
+                "  warning: global cargo config ({}) sets debug=\"line-tables-only\", which can override workspace debug=0 profiles and enlarge objects/RSS",
+                cfg.display()
+            );
+        }
+        if text.contains("incremental = false") || text.contains("incremental=false") {
+            warned = true;
+            println!(
+                "  warning: global cargo config ({}) sets incremental=false, which disables cross-worktree forked incremental sessions",
+                cfg.display()
+            );
+        }
+        if !warned {
+            println!("  cargo config: {} (ok)", cfg.display());
+        }
+    }
+    Ok(())
+}
+
+fn discover_hstn_rustc() -> Option<OsString> {
+    if let Some(driver) = std::env::var_os("HSTN_RUSTC").filter(|v| !v.is_empty()) {
+        return Some(driver);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let sibling = exe
+        .parent()?
+        .join(format!("hstn-rustc{}", std::env::consts::EXE_SUFFIX));
+    sibling.is_file().then(|| sibling.into_os_string())
+}
+
+fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
+    let mut no_reuse = false;
+    let mut virtual_ws = false;
+    let mut checksum_freshness = false;
+    let mut cargo_args: Vec<OsString> = Vec::with_capacity(args.len() + 2);
+    let mut parsing_hstn_flags = true;
+    for arg in args {
+        if parsing_hstn_flags {
+            if arg == "--no-reuse" {
+                no_reuse = true;
+                continue;
+            }
+            if arg == "--virtual-ws" {
+                virtual_ws = true;
+                continue;
+            }
+            if arg == "--checksum-freshness" {
+                checksum_freshness = true;
+                continue;
+            }
+        }
+        parsing_hstn_flags = false;
+        cargo_args.push(arg.clone());
+    }
+    if cargo_args.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: hstn cargo [--no-reuse] [--virtual-ws] [--checksum-freshness] <cargo-args...>",
+        ));
+    }
+
+    if checksum_freshness {
+        let insert_at = cargo_args
+            .first()
+            .and_then(|a| a.to_str())
+            .is_some_and(|s| s.starts_with('+')) as usize;
+        cargo_args.insert(insert_at, OsString::from("-Z"));
+        cargo_args.insert(insert_at + 1, OsString::from("checksum-freshness"));
+    }
+
+    let cargo_bin = std::env::var_os("HSTN_CARGO")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| OsString::from("cargo"));
+    let started = Instant::now();
+    let mut cmd = Command::new(&cargo_bin);
+    cmd.args(&cargo_args).env("HSTN_HOME", home);
+    if no_reuse {
+        cmd.env("HSTN_NO_REUSE", "1");
+    }
+    if virtual_ws {
+        cmd.env("HSTN_VIRTUAL_WS_ROOT", "/hstn-virtual-ws");
+    }
+    if checksum_freshness {
+        cmd.env("CARGO_UNSTABLE_CHECKSUM_FRESHNESS", "true")
+            .env("CARGO_BUILD_FINGERPRINT", "content");
+    }
+    if let Some(driver) = discover_hstn_rustc() {
+        cmd.env("RUSTC", driver);
+    }
+    let child = cmd.spawn()?;
+    let res = wait_with_maxrss(child)?;
+    eprintln!(
+        "hstn: {:.2} s · peak {} · reuse={} · virtual_ws={} · checksum={}",
+        started.elapsed().as_secs_f64(),
+        human_bytes(res.max_rss_bytes),
+        if no_reuse { "off" } else { "on" },
+        if virtual_ws { "on" } else { "off" },
+        if checksum_freshness { "on" } else { "off" }
+    );
+    Ok(ExitCode::from(res.status.code().unwrap_or(1) as u8))
+}
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage: hstn <status | du | gc [--cap SIZE] | doctor | verify | cargo [--no-reuse] [--virtual-ws] [--checksum-freshness] ARGS...>"
+    );
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let Some(sub) = args.first().and_then(|a| a.to_str()) else {
+        return usage();
+    };
+    let home = hstn_home();
+    let rest = &args[1..];
+    let res: io::Result<ExitCode> = match sub {
+        "status" => cmd_status(&home).map(|()| ExitCode::SUCCESS),
+        "du" => cmd_du(&home).map(|()| ExitCode::SUCCESS),
+        "gc" => cmd_gc(&home, rest).map(|()| ExitCode::SUCCESS),
+        "doctor" => cmd_doctor(&home).map(|()| ExitCode::SUCCESS),
+        "verify" => cmd_verify(&home),
+        "cargo" => cmd_cargo(&home, rest),
+        _ => return usage(),
+    };
+    match res {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("hstn: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_size_handles_common_suffixes() {
+        assert_eq!(parse_size("0"), Some(0));
+        assert_eq!(parse_size("512K"), Some(512 << 10));
+        assert_eq!(parse_size("2.5G"), Some(((2.5) * (1u64 << 30) as f64) as u64));
+        assert_eq!(parse_size("10MiB"), Some(10 << 20));
+        assert_eq!(parse_size("bad"), None);
+    }
+}

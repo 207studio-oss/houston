@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Hygiene & Leak Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tracked files for local paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          s=/
+          b='\'
+          pat="(${s}Users${s}|${s}home${s}|C:${b}${b}Users${b}${b})"
+          if git grep -n -E "$pat"; then
+            echo "Local path leaked into tracked files" >&2
+            exit 1
+          fi
+
+  universal-crates:
+    name: Universal (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+          - label: linux-aarch64
+            os: ubuntu-24.04-arm
+          - label: macos-aarch64
+            os: macos-14
+          - label: windows-x86_64
+            os: windows-latest
+          - label: windows-aarch64
+            os: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Test and lint workspace stable crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --manifest-path tests/compat/Cargo.toml --lib --locked
+          cargo test --manifest-path tests/compat/Cargo.toml --tests --no-run --locked
+          cargo build --manifest-path tests/compat/Cargo.toml --bin hstn_bench --locked
+          cargo clippy --manifest-path tests/compat/Cargo.toml --all-targets --locked -- -D warnings
+
+  macos-release:
+    name: macOS Debug Matrix & Release Leak Check (debug=${{ matrix.debug_mode }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        debug_mode: ["0", "line-tables-only"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run workspace tests
+        env:
+          CARGO_PROFILE_DEV_DEBUG: ${{ matrix.debug_mode }}
+        run: cargo test --workspace --locked
+      - name: Release build and binary leak check
+        if: matrix.debug_mode == '0'
+        run: sh release/build.sh
+
+  compiler-driver:
+    name: Driver & Live Compat (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+          - label: macos-aarch64
+            os: macos-14
+          - label: windows-x86_64
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustc-dev, llvm-tools-preview, clippy
+      - name: Build hstn, hstn-rustc shim, and hstn-rustc-driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p hstn --release --locked
+          cargo build --manifest-path compiler/hstn-rustc/Cargo.toml --bins --release --locked
+          cargo clippy --manifest-path compiler/hstn-rustc/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Run live tests/compat against pinned hstn-rustc
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext=""
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            ext=".exe"
+          fi
+          sysroot="$(rustc --print sysroot)"
+          export STOCK_RUSTC_BIN="${sysroot}/bin/rustc${ext}"
+          export HSTN_BIN="${PWD}/target/release/hstn${ext}"
+          export HSTN_RUSTC_BIN="${PWD}/compiler/hstn-rustc/target/release/hstn-rustc${ext}"
+          cargo test --manifest-path tests/compat/Cargo.toml --locked

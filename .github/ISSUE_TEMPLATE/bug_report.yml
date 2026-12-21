@@ -1,0 +1,32 @@
+name: Bug Report (Correctness / Equivalence / Crash)
+description: Report any divergence from stock rustc, stale replay, memory/disk issue, or platform failure
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe the divergence from stock rustc or failure.
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host OS, Architecture & Filesystem
+      placeholder: "e.g. macOS 15 aarch64 APFS / Ubuntu 24.04 x86_64 ext4 / Windows 11 x86_64 NTFS"
+    validations:
+      required: true
+  - type: input
+    id: toolchain
+    attributes:
+      label: Toolchain & Debuginfo Profile
+      placeholder: "rustc -vV output and profile debug setting (e.g. debug = line-tables-only)"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproducer
+      description: Exact commands showing stock rustc output vs compiler output.
+    validations:
+      required: true
