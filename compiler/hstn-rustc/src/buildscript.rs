@@ -8,14 +8,14 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::SystemTime;
 
 use hstn_core::{CanonicalHasher, Digest};
-use hstn_runtime::{CasStore, hash_file_streaming, hash_tree};
+use hstn_runtime::{CasStore, DigestCache, hash_file_streaming, hash_tree};
 use hstn_sys::{
     FileLock, host_profile, install_new_inode_atomic, is_executable_file, path_to_os_bytes,
     unique_staging_path, write_atomic,
 };
 use serde_json::{Value, json};
 
-const KEY_VERSION: &str = "hstn.buildscript.v1";
+const KEY_VERSION: &str = "hstn.buildscript.v2";
 const REAL_TAG: &str = ".hstn-real";
 
 const KEYED_ENV: &[&str] = &[
@@ -224,13 +224,6 @@ fn hash_watch_path(path: &Path) -> io::Result<String> {
     }
 }
 
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
 fn strip_verbatim(s: &str) -> Option<String> {
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         Some(format!(r"\\{rest}"))
@@ -245,20 +238,20 @@ fn push_unique_pair(pairs: &mut Vec<(String, &'static str)>, s: String, tok: &'s
     }
 }
 
-fn push_unique_needle(needles: &mut Vec<(Vec<u8>, &'static str)>, b: Vec<u8>, tok: &'static str) {
+fn push_unique_needle(needles: &mut Vec<(&'static str, Vec<u8>)>, tok: &'static str, b: Vec<u8>) {
     if b.len() > 1
         && !needles
             .iter()
-            .any(|(existing, existing_tok)| existing == &b && *existing_tok == tok)
+            .any(|(existing_tok, existing)| *existing_tok == tok && existing == &b)
     {
-        needles.push((b, tok));
+        needles.push((tok, b));
     }
 }
 
 struct RootMap {
     primary: Vec<(&'static str, String)>,
     pairs: Vec<(String, &'static str)>,
-    baked_needles: Vec<(Vec<u8>, &'static str)>,
+    baked_needles: Vec<(&'static str, Vec<u8>)>,
     pkg: PathBuf,
 }
 
@@ -266,7 +259,7 @@ impl RootMap {
     fn new(pkg: PathBuf, out_dir: PathBuf, target: PathBuf, cargo: PathBuf) -> Self {
         let mut primary: Vec<(&'static str, String)> = Vec::new();
         let mut pairs: Vec<(String, &'static str)> = Vec::new();
-        let mut baked_needles: Vec<(Vec<u8>, &'static str)> = Vec::new();
+        let mut baked_needles: Vec<(&'static str, Vec<u8>)> = Vec::new();
         for (p, tok) in [
             (&out_dir, "$HSTN_BS_OUT"),
             (&target, "$HSTN_BS_TARGET"),
@@ -277,10 +270,11 @@ impl RootMap {
             if let Some(s) = p.to_str().map(|s| s.trim_end_matches(['/', '\\']))
                 && s.len() > 1
             {
-                primary.push((tok, s.to_string()));
+                let clean = strip_verbatim(s).unwrap_or_else(|| s.to_string());
+                primary.push((tok, clean.clone()));
                 variants.push(s.to_string());
-                if let Some(stripped) = strip_verbatim(s) {
-                    variants.push(stripped);
+                if clean != s {
+                    variants.push(clean);
                 }
             }
             if let Ok(c) = fs::canonicalize(p)
@@ -297,11 +291,11 @@ impl RootMap {
                     let fwd = v.replace('\\', "/");
                     let esc = v.replace('\\', r"\\");
                     push_unique_pair(&mut pairs, fwd.clone(), tok);
-                    push_unique_needle(&mut baked_needles, fwd.into_bytes(), tok);
-                    push_unique_needle(&mut baked_needles, esc.into_bytes(), tok);
+                    push_unique_needle(&mut baked_needles, tok, fwd.into_bytes());
+                    push_unique_needle(&mut baked_needles, tok, esc.into_bytes());
                 }
                 push_unique_pair(&mut pairs, v.clone(), tok);
-                push_unique_needle(&mut baked_needles, v.into_bytes(), tok);
+                push_unique_needle(&mut baked_needles, tok, v.into_bytes());
             }
         }
         pairs.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
@@ -346,10 +340,11 @@ impl RootMap {
             .map(|(_, s)| s.as_str())
     }
 
+    #[cfg(test)]
     fn baked_tokens(&self, bytes: &[u8]) -> Vec<&'static str> {
         let mut out = Vec::new();
-        for (needle, tok) in &self.baked_needles {
-            if contains_subslice(bytes, needle) && !out.contains(tok) {
+        for (tok, needle) in &self.baked_needles {
+            if !out.contains(tok) && memchr::memmem::find(bytes, needle).is_some() {
                 out.push(*tok);
             }
         }
@@ -388,10 +383,10 @@ impl BuildScriptRun {
         })
     }
 
-    fn key(&self, bundle: Digest) -> io::Result<String> {
+    fn key(&self, bundle: Digest, digest_cache: &DigestCache) -> io::Result<String> {
         let mut h = CanonicalHasher::new(KEY_VERSION);
         h.digest(&bundle);
-        let real_digest = hash_file_streaming(&self.real)?;
+        let real_digest = digest_cache.hash_file(&self.real)?;
         h.digest(&real_digest);
         let profile = host_profile();
         h.str(profile.os).str(profile.arch);
@@ -420,9 +415,6 @@ impl BuildScriptRun {
         h.u64(vars.len() as u64);
         for (k, v) in vars {
             h.str(&k);
-            if k == "NUM_JOBS" {
-                continue;
-            }
             if k == "RUSTC" {
                 h.str("$HSTN_RUSTC");
                 continue;
@@ -554,11 +546,10 @@ impl BuildScriptRun {
         let mut out_items = Vec::with_capacity(produced.len());
         let mut baked: BTreeSet<&'static str> = BTreeSet::new();
         for p in produced {
-            let raw = fs::read(&p)?;
-            for tok in self.roots.baked_tokens(&raw) {
+            let (blob, tokens) = store.put_file_and_scan(&p, &self.roots.baked_needles)?;
+            for tok in tokens {
                 baked.insert(tok);
             }
-            let blob = store.put_bytes(&raw)?;
             let executable = is_executable_file(&p);
             let rel = p.strip_prefix(&self.out_dir).map_err(io::Error::other)?;
             let rel_str = rel
@@ -689,11 +680,12 @@ pub fn run_trampoline(argv0: &Path, args: Vec<OsString>, home: PathBuf, bundle: 
         return run_real_passthrough(&real, &args);
     };
 
-    let Ok(store) = CasStore::open(home) else {
+    let Ok(store) = CasStore::open(home.clone()) else {
         log_script_event("script-miss", &run.pkg_name);
         return run_real_passthrough(&run.real, &run.args);
     };
-    let Ok(key) = run.key(bundle) else {
+    let digest_cache = DigestCache::open(&home);
+    let Ok(key) = run.key(bundle, &digest_cache) else {
         log_script_event("script-miss", &run.pkg_name);
         return run_real_passthrough(&run.real, &run.args);
     };
@@ -766,7 +758,6 @@ mod tests {
 
         let fwd_slash = r#"const P: &str = "D:/work/WS~1/target-a/debug/build/bs_taint";"#;
         assert!(roots.baked_tokens(fwd_slash.as_bytes()).contains(&"$HSTN_BS_TARGET"));
-
         assert_eq!(roots.root_for("$HSTN_BS_TARGET"), target.to_str());
         assert_eq!(
             roots.restore("cargo:rustc-link-search=native=$HSTN_BS_OUT"),
@@ -785,5 +776,6 @@ mod tests {
                 .baked_tokens(stripped_escaped.as_bytes())
                 .contains(&"$HSTN_BS_TARGET")
         );
+        assert_eq!(verbatim.root_for("$HSTN_BS_TARGET"), Some(r"D:\work\longname\target-a"));
     }
 }

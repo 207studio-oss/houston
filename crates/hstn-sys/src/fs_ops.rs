@@ -11,6 +11,54 @@ pub enum PlacementKind {
     Copy,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileStamp {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_ns: u128,
+    pub ctime_ns: u128,
+    pub coarse_time: bool,
+}
+
+pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
+    let meta = fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mtime_ns = (meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128).max(0)
+            as u128;
+        let ctime_ns = (meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128).max(0)
+            as u128;
+        let coarse_time = meta.mtime_nsec() == 0 && meta.ctime_nsec() == 0;
+        Ok(FileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime_ns,
+            ctime_ns,
+            coarse_time,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Ok(FileStamp {
+            dev: 0,
+            ino: 0,
+            size: meta.len(),
+            mtime_ns,
+            ctime_ns: 0,
+            coarse_time: true,
+        })
+    }
+}
+
 pub fn unique_staging_path(dir: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()

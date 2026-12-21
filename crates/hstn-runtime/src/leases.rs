@@ -72,6 +72,12 @@ impl LeaseTable {
         Ok(active)
     }
 
+    pub fn active_thread_count(&self) -> usize {
+        self.active_leases()
+            .map(|leases| leases.iter().map(|l| l.threads.max(1)).sum())
+            .unwrap_or(0)
+    }
+
     pub fn try_admit(
         &self,
         req: &AdmissionRequest,
@@ -87,6 +93,7 @@ impl LeaseTable {
                     package_family: req.package_family.clone(),
                     phase: req.phase,
                     bytes: req.predicted_bytes,
+                    threads: req.threads.max(1),
                 };
                 let guard = self.create_lease_file(lease)?;
                 Ok(Ok((guard, decision)))
@@ -101,12 +108,35 @@ impl LeaseTable {
         budget_fn: impl Fn() -> io::Result<Budget>,
         poll_interval: Duration,
     ) -> io::Result<(LeaseGuard, AdmissionDecision, Duration)> {
+        self.admit_blocking_with_timeout(req, budget_fn, poll_interval, None)
+    }
+
+    pub fn admit_blocking_with_timeout(
+        &self,
+        req: &AdmissionRequest,
+        budget_fn: impl Fn() -> io::Result<Budget>,
+        poll_interval: Duration,
+        timeout: Option<Duration>,
+    ) -> io::Result<(LeaseGuard, AdmissionDecision, Duration)> {
         let started = Instant::now();
         loop {
             let budget = budget_fn()?;
             match self.try_admit(req, &budget)? {
                 Ok((guard, decision)) => return Ok((guard, decision, started.elapsed())),
-                Err(_) => thread::sleep(poll_interval),
+                Err(_) => {
+                    if timeout.is_some_and(|limit| started.elapsed() >= limit) {
+                        let lease = Lease {
+                            unit: req.unit,
+                            package_family: req.package_family.clone(),
+                            phase: req.phase,
+                            bytes: req.predicted_bytes,
+                            threads: req.threads.max(1),
+                        };
+                        let guard = self.create_lease_file(lease)?;
+                        return Ok((guard, AdmissionDecision::AdmitOversizedSolo, started.elapsed()));
+                    }
+                    thread::sleep(poll_interval);
+                }
             }
         }
     }
@@ -190,13 +220,20 @@ impl RssStore {
             Some(Value::Object(m)) => m,
             _ => serde_json::Map::new(),
         };
+        let key_str = format_rss_key(key);
+        let prev_val = raw.get(&key_str).and_then(Value::as_u64);
         let mut pred = RssPredictor::default();
-        if let Some(prev) = raw.get(&format_rss_key(key)).and_then(Value::as_u64) {
+        if let Some(prev) = prev_val {
             pred.record(key, prev);
         }
         pred.record(key, observed_bytes);
         let updated = pred.predict(key, observed_bytes);
-        raw.insert(format_rss_key(key), json!(updated));
+        if let Some(prev) = prev_val
+            && updated <= prev.saturating_add(prev / 10)
+        {
+            return Ok(prev);
+        }
+        raw.insert(key_str, json!(updated));
         let encoded = serde_json::to_vec_pretty(&Value::Object(raw))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_atomic(&self.path, &encoded)?;
@@ -218,6 +255,7 @@ fn encode_lease_json(lease: &Lease) -> Vec<u8> {
         "family": lease.package_family,
         "phase": lease.phase as u8,
         "bytes": lease.bytes,
+        "threads": lease.threads.max(1),
     }))
     .unwrap_or_default()
 }
@@ -233,11 +271,13 @@ fn decode_lease_json(bytes: &[u8]) -> Option<Lease> {
         _ => return None,
     };
     let bytes = v["bytes"].as_u64()?;
+    let threads = v["threads"].as_u64().unwrap_or(1).max(1) as usize;
     Some(Lease {
         unit,
         package_family,
         phase,
         bytes,
+        threads,
     })
 }
 

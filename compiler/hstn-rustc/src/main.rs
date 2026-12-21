@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::env::consts::EXE_SUFFIX;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read as IoRead, Write};
+use std::io::{self, BufRead, BufReader, Read as IoRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
@@ -15,7 +15,7 @@ use hstn_core::{
     RPath, Read, Root, RssKey, SessionId, ValidatedGeneration, Warmth,
 };
 use hstn_runtime::{
-    CasStore, FsOracle, LeaseTable, RssStore, SingleflightOutcome, enter_singleflight,
+    CasStore, DigestCache, FsOracle, LeaseTable, RssStore, SingleflightOutcome, enter_singleflight,
     hydrate_best_fork_session, live_host_budget, prune_incremental_sessions,
     snapshot_incremental_session,
 };
@@ -266,6 +266,9 @@ fn run_driver_with_stdin(
 }
 
 fn rcgu_objects_for(job: &ParsedJob) -> Vec<PathBuf> {
+    if !job.has_debuginfo && !job.is_linked {
+        return Vec::new();
+    }
     let prefix = format!("{}{}.{}.", job.crate_name, job.extra_filename, job.crate_name);
     let Ok(rd) = fs::read_dir(&job.out_dir) else {
         return Vec::new();
@@ -284,6 +287,7 @@ fn rcgu_objects_for(job: &ParsedJob) -> Vec<PathBuf> {
 
 fn replay_generation(
     store: &CasStore,
+    digest_cache: &DigestCache,
     job: &ParsedJob,
     valid: &ValidatedGeneration,
 ) -> io::Result<()> {
@@ -319,6 +323,7 @@ fn replay_generation(
         } else {
             let blob_path = store.blob_path(&blob);
             install_new_inode_atomic(&blob_path, &dest, executable)?;
+            digest_cache.seed(&dest, blob);
         }
     }
 
@@ -337,21 +342,8 @@ fn replay_generation(
     Ok(())
 }
 
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
-fn extract_traced_ws_files(trace_file: &Path, job: &ParsedJob) -> BTreeMap<RPath, Digest> {
+fn extract_traced_ws_files(trace: &Value, job: &ParsedJob) -> BTreeMap<RPath, Digest> {
     let mut files = BTreeMap::new();
-    let Ok(bytes) = fs::read(trace_file) else {
-        return files;
-    };
-    let Ok(trace) = serde_json::from_slice::<Value>(&bytes) else {
-        return files;
-    };
     if let Some(entries) = trace["files"].as_array() {
         for entry in entries {
             let (Some(path_str), Some(hex)) = (entry[0].as_str(), entry[1].as_str()) else {
@@ -372,15 +364,14 @@ fn extract_traced_ws_files(trace_file: &Path, job: &ParsedJob) -> BTreeMap<RPath
 
 fn ingest_traced_compile(
     store: &CasStore,
+    digest_cache: &DigestCache,
     job: &ParsedJob,
-    trace_file: &Path,
+    trace: &Value,
     stdout: &[u8],
     stderr: &[u8],
     session: Option<SessionId>,
 ) -> io::Result<bool> {
-    let trace_bytes = fs::read(trace_file)?;
-    let trace: Value = serde_json::from_slice(&trace_bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let _gc_lease = store.shared_gc_lease()?;
 
     let mut reads: Vec<Read> = Vec::new();
     let mut root_tainted: Vec<Root> = Vec::new();
@@ -452,7 +443,12 @@ fn ingest_traced_compile(
     }
 
     let mut artifact_paths: Vec<PathBuf> = Vec::new();
-    let stderr_str = String::from_utf8_lossy(stderr);
+    let Ok(stdout_str) = std::str::from_utf8(stdout) else {
+        return Ok(false);
+    };
+    let Ok(stderr_str) = std::str::from_utf8(stderr) else {
+        return Ok(false);
+    };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     for line in stderr_str
         .lines()
@@ -509,13 +505,14 @@ fn ingest_traced_compile(
             let norm = replace_roots_with_tokens(&text, &job.bindings, &job.extra_filename);
             store.put_bytes(norm.as_bytes())?
         } else {
-            let raw = fs::read(abs)?;
-            for (root, needle) in &root_bytes {
-                if contains_subslice(&raw, needle) && !root_tainted.contains(root) {
-                    root_tainted.push(*root);
+            let (digest, tainted) = store.put_file_and_scan(abs, &root_bytes)?;
+            for root in tainted {
+                if !root_tainted.contains(&root) {
+                    root_tainted.push(root);
                 }
             }
-            store.put_bytes(&raw)?
+            digest_cache.seed(abs, digest);
+            digest
         };
         if primary_blob.is_none() && !is_dep_info {
             primary_blob = Some(blob);
@@ -553,8 +550,8 @@ fn ingest_traced_compile(
     let rmeta = primary_blob.unwrap_or_else(|| members[0].digest);
     let spans = store.put_bytes(b"")?;
     let diag_doc = json!({
-        "stdout": replace_roots_with_tokens(&String::from_utf8_lossy(stdout), &job.bindings, &job.extra_filename),
-        "stderr": replace_roots_with_tokens(&stderr_str, &job.bindings, &job.extra_filename),
+        "stdout": replace_roots_with_tokens(stdout_str, &job.bindings, &job.extra_filename),
+        "stderr": replace_roots_with_tokens(stderr_str, &job.bindings, &job.extra_filename),
         "outputs": output_records,
     });
     let diag_bytes = serde_json::to_vec(&diag_doc)
@@ -578,6 +575,48 @@ fn ingest_traced_compile(
     Ok(true)
 }
 
+fn pump_lines_and_capture<R: IoRead, W: Write>(reader: R, mut out: W) -> Vec<u8> {
+    let mut br = BufReader::with_capacity(32 * 1024, reader);
+    let mut line = Vec::with_capacity(4096);
+    let mut captured = Vec::new();
+    let mut broken = false;
+    loop {
+        line.clear();
+        match br.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if !broken && (out.write_all(&line).is_err() || out.flush().is_err()) {
+                    broken = true;
+                }
+                captured.extend_from_slice(&line);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+fn pump_chunks_and_capture<R: IoRead, W: Write>(mut reader: R, mut out: W) -> Vec<u8> {
+    let mut buf = [0u8; 32 * 1024];
+    let mut captured = Vec::new();
+    let mut broken = false;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !broken && (out.write_all(&buf[..n]).is_err() || out.flush().is_err()) {
+                    broken = true;
+                }
+                captured.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
 fn spawn_driver_traced(
     args: &[String],
     sysroot: &Path,
@@ -591,21 +630,17 @@ fn spawn_driver_traced(
         .stderr(Stdio::piped())
         .spawn()?;
 
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
     let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = out_pipe {
-            let _ = io::Read::read_to_end(p, &mut buf);
-        }
-        buf
+        out_pipe
+            .map(|p| pump_chunks_and_capture(p, io::stdout()))
+            .unwrap_or_default()
     });
     let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = err_pipe {
-            let _ = io::Read::read_to_end(p, &mut buf);
-        }
-        buf
+        err_pipe
+            .map(|p| pump_lines_and_capture(p, io::stderr()))
+            .unwrap_or_default()
     });
 
     let res = wait_with_maxrss(child)?;
@@ -623,7 +658,34 @@ fn build_script_exe_path(job: &ParsedJob) -> PathBuf {
         .join(format!("{}{}{EXE_SUFFIX}", job.crate_name, job.extra_filename))
 }
 
-fn run_shareable(job: &ParsedJob, effective_args: &[String], sysroot: &Path) -> ExitCode {
+fn choose_tail_threads(job: &ParsedJob, table: Option<&LeaseTable>) -> usize {
+    if job.has_explicit_threads || !job.is_workspace_crate || job.is_build_script {
+        return 1;
+    }
+    if let Ok(raw) = std::env::var("HSTN_TAIL_THREADS")
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+    {
+        return parsed.clamp(1, 8);
+    }
+    let Ok(budget) = live_host_budget() else {
+        return 1;
+    };
+    if budget.cpu_slots < 4 || budget.is_squeezed() {
+        return 1;
+    }
+    let active_threads = table.map(LeaseTable::active_thread_count).unwrap_or(0);
+    if active_threads > 2 {
+        return 1;
+    }
+    budget.cpu_slots.saturating_sub(active_threads).clamp(2, 4)
+}
+
+fn run_shareable(
+    job: &ParsedJob,
+    effective_args: &[String],
+    sysroot: &Path,
+    digest_cache: &DigestCache,
+) -> ExitCode {
     let home = hstn_home();
     let Ok(store) = CasStore::open(home.clone()) else {
         log_event(&format!("private {} store-error", job.crate_name));
@@ -633,7 +695,7 @@ fn run_shareable(job: &ParsedJob, effective_args: &[String], sysroot: &Path) -> 
 
     match enter_singleflight(&store, job.probe_id, &oracle) {
         Ok(SingleflightOutcome::Replayed(valid)) => {
-            if replay_generation(&store, job, &valid).is_ok() {
+            if replay_generation(&store, digest_cache, job, &valid).is_ok() {
                 if job.is_build_script {
                     let _ = buildscript::install_trampoline(&build_script_exe_path(job));
                 }
@@ -671,16 +733,24 @@ fn run_shareable(job: &ParsedJob, effective_args: &[String], sysroot: &Path) -> 
                 .as_ref()
                 .map(|r| r.load().predict(rss_key, 128 << 20))
                 .unwrap_or(128 << 20);
-            let _lease_guard = LeaseTable::open(&home).ok().and_then(|table| {
+            let lease_table = LeaseTable::open(&home).ok();
+            let tail_threads = choose_tail_threads(job, lease_table.as_ref());
+            let lease_guard = lease_table.as_ref().and_then(|table| {
                 let req = AdmissionRequest {
                     unit: job.unit_id,
                     package_family: job.crate_name.clone(),
                     phase,
                     predicted_bytes: predicted,
+                    threads: tail_threads,
                     priority: true,
                 };
                 table
-                    .admit_blocking(&req, live_host_budget, Duration::from_millis(10))
+                    .admit_blocking_with_timeout(
+                        &req,
+                        live_host_budget,
+                        Duration::from_millis(10),
+                        Some(Duration::from_secs(15)),
+                    )
                     .ok()
                     .map(|(g, _, _)| g)
             });
@@ -690,26 +760,22 @@ fn run_shareable(job: &ParsedJob, effective_args: &[String], sysroot: &Path) -> 
                 .and_then(|v| v.into_string().ok())
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "/hstn-root-ws".to_string());
-            let compile_args = prepare_compile_args(
-                effective_args,
-                &job.crate_name,
-                job.unit_id,
-                job.incremental_dir.as_deref(),
-                job.is_proc_macro,
-                &ws_virt,
-                &job.bindings,
-            );
+            let compile_args = prepare_compile_args(effective_args, job, &ws_virt, tail_threads);
             let result = spawn_driver_traced(&compile_args, sysroot, &trace_file);
+            drop(lease_guard);
+
             match result {
                 Ok((code, stdout, stderr, max_rss)) => {
-                    let _ = io::stdout().write_all(&stdout);
-                    let _ = io::stderr().write_all(&stderr);
                     if code == ExitCode::SUCCESS {
                         if let Some(rss) = &rss_store {
                             let _ = rss.record(rss_key, max_rss);
                         }
+                        let parsed_trace: Option<Value> = fs::read(&trace_file)
+                            .ok()
+                            .and_then(|b| serde_json::from_slice(&b).ok());
                         let new_session = job.incremental_dir.as_deref().and_then(|inc| {
-                            let ws_files = extract_traced_ws_files(&trace_file, job);
+                            let trace = parsed_trace.as_ref()?;
+                            let ws_files = extract_traced_ws_files(trace, job);
                             let sid = snapshot_incremental_session(
                                 &store,
                                 inc,
@@ -725,15 +791,21 @@ fn run_shareable(job: &ParsedJob, effective_args: &[String], sysroot: &Path) -> 
                         if forked_base.is_some() {
                             log_event(&format!("fork-hit {}", job.crate_name));
                         }
-                        let published = ingest_traced_compile(
-                            &store,
-                            job,
-                            &trace_file,
-                            &stdout,
-                            &stderr,
-                            new_session,
-                        )
-                        .unwrap_or(false);
+                        let published = parsed_trace
+                            .as_ref()
+                            .and_then(|trace| {
+                                ingest_traced_compile(
+                                    &store,
+                                    digest_cache,
+                                    job,
+                                    trace,
+                                    &stdout,
+                                    &stderr,
+                                    new_session,
+                                )
+                                .ok()
+                            })
+                            .unwrap_or(false);
                         if job.is_build_script {
                             let _ = buildscript::install_trampoline(&build_script_exe_path(job));
                         }
@@ -782,8 +854,9 @@ fn main() -> ExitCode {
     let sysroot = pinned_sysroot();
     let effective_args = with_default_sysroot(&raw_args, &sysroot);
     let bundle = bundle_digest();
+    let digest_cache = DigestCache::open(&hstn_home());
 
-    match classify(&effective_args, bundle, &sysroot) {
+    match classify(&effective_args, bundle, &sysroot, &digest_cache) {
         CompilePlan::Probe => {
             log_event("probe");
             run_cached_probe(&effective_args, bundle, &sysroot)
@@ -792,13 +865,35 @@ fn main() -> ExitCode {
             log_event(&format!("private {crate_name} {reason}"));
             run_driver_passthrough(&effective_args, &sysroot)
         }
-        CompilePlan::Shareable(job) => run_shareable(&job, &effective_args, &sysroot),
+        CompilePlan::Shareable(job) => {
+            run_shareable(&job, &effective_args, &sysroot, &digest_cache)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BrokenWriter;
+    impl Write for BrokenWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        }
+    }
+
+    #[test]
+    fn streaming_pumps_keep_draining_after_broken_pipe() {
+        let data = b"{\"$message_type\":\"artifact\",\"artifact\":\"a.rmeta\"}\nline2\n";
+        let captured = pump_lines_and_capture(&data[..], BrokenWriter);
+        assert_eq!(captured, data);
+
+        let chunk_captured = pump_chunks_and_capture(&data[..], BrokenWriter);
+        assert_eq!(chunk_captured, data);
+    }
 
     #[test]
     fn prepend_search_dirs_deduplicates_and_preserves_order() {

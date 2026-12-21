@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use hstn_runtime::CasStore;
@@ -62,12 +62,12 @@ fn status_du_doctor_gc_and_verify_work_end_to_end() {
 }
 
 #[test]
-fn cargo_subcommand_passes_p2_flags_without_fallback() {
+fn cargo_subcommand_passes_flags_without_fallback() {
     let home = temp_home("cargo");
     let fake_driver = home.join(format!("hstn-rustc{}", std::env::consts::EXE_SUFFIX));
-    fs::write(&fake_driver, b"").unwrap();
+    fs::copy(HSTN, &fake_driver).unwrap();
     let out = Command::new(HSTN)
-        .args(["cargo", "--no-reuse", "--virtual-ws", "--version"])
+        .args(["cargo", "--no-reuse", "--virtual-ws", "--fast-linker", "--version"])
         .env("HSTN_HOME", &home)
         .env("HSTN_CARGO", env!("CARGO"))
         .env("HSTN_RUSTC", &fake_driver)
@@ -78,12 +78,12 @@ fn cargo_subcommand_passes_p2_flags_without_fallback() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("reuse=off"), "{stderr}");
     assert!(stderr.contains("virtual_ws=on"), "{stderr}");
-    assert!(stderr.contains("checksum=off"), "{stderr}");
+    assert!(stderr.contains("backend=llvm"), "{stderr}");
     let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
-fn cargo_subcommand_refuses_fallback_when_hstn_rustc_is_missing() {
+fn cargo_subcommand_refuses_fallback_when_hstn_rustc_is_missing_or_not_executable() {
     let home = temp_home("cargo-no-driver");
     let isolated_bin_dir = home.join("bin");
     fs::create_dir_all(&isolated_bin_dir).unwrap();
@@ -98,32 +98,78 @@ fn cargo_subcommand_refuses_fallback_when_hstn_rustc_is_missing() {
         .env_remove("HSTN_RUSTC")
         .output()
         .unwrap();
+    assert!(!missing_sibling.status.success());
     assert!(
-        !missing_sibling.status.success(),
-        "hstn cargo must fail when sibling hstn-rustc is missing"
-    );
-    let err1 = String::from_utf8_lossy(&missing_sibling.stderr);
-    assert!(
-        err1.contains("refusing to fall back to stock rustc"),
-        "expected explicit zero-fallback error, got: {err1}"
+        String::from_utf8_lossy(&missing_sibling.stderr)
+            .contains("refusing to fall back to stock rustc")
     );
 
-    let missing_env_driver = home.join("missing-hstn-rustc");
-    let bad_env = Command::new(&isolated_hstn)
+    let non_exec_driver = home.join("not-executable-driver");
+    fs::write(&non_exec_driver, b"not executable").unwrap();
+    let bad_mode = Command::new(&isolated_hstn)
         .args(["cargo", "--version"])
         .env("HSTN_HOME", &home)
         .env("HSTN_CARGO", &nonexistent_cargo)
-        .env("HSTN_RUSTC", &missing_env_driver)
+        .env("HSTN_RUSTC", &non_exec_driver)
         .output()
         .unwrap();
+    assert!(!bad_mode.status.success());
     assert!(
-        !bad_env.status.success(),
-        "hstn cargo must fail when HSTN_RUSTC points to a missing file"
+        String::from_utf8_lossy(&bad_mode.stderr).contains("refusing to fall back to stock rustc")
     );
-    let err2 = String::from_utf8_lossy(&bad_env.stderr);
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cargo_subcommand_propagates_driver_and_clears_inherited_wrappers() {
+    let home = temp_home("cargo-propagate");
+    let proj = home.join("proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::create_dir_all(proj.join(".cargo")).unwrap();
+    fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"prop_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(proj.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+    fs::write(
+        proj.join(".cargo/config.toml"),
+        "[build]\nrustc = \"nonexistent-cfg-rustc\"\nrustc-wrapper = \"nonexistent-cfg-wrapper\"\nrustc-workspace-wrapper = \"nonexistent-cfg-ws-wrapper\"\n",
+    )
+    .unwrap();
+
+    let cargo_bin = Path::new(env!("CARGO"));
+    let real_rustc = cargo_bin.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+    assert!(real_rustc.is_file());
+    let target_dir = home.join("target");
+
+    let out = Command::new(HSTN)
+        .args(["cargo", "check", "-v", "--target-dir"])
+        .arg(&target_dir)
+        .current_dir(&proj)
+        .env("HSTN_HOME", &home)
+        .env("HSTN_CARGO", cargo_bin)
+        .env("HSTN_RUSTC", &real_rustc)
+        .env("RUSTC", "nonexistent-env-rustc")
+        .env("CARGO_BUILD_RUSTC", "nonexistent-env-build-rustc")
+        .env("RUSTC_WRAPPER", "nonexistent-env-wrapper")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "nonexistent-env-build-wrapper")
+        .env("RUSTC_WORKSPACE_WRAPPER", "nonexistent-env-ws-wrapper")
+        .env(
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            "nonexistent-env-build-ws-wrapper",
+        )
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
     assert!(
-        err2.contains("refusing to fall back to stock rustc"),
-        "expected explicit zero-fallback error for bad HSTN_RUSTC, got: {err2}"
+        stderr.contains(&real_rustc.to_string_lossy().into_owned()),
+        "{stderr}"
     );
 
     let _ = fs::remove_dir_all(&home);

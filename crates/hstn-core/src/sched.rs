@@ -30,6 +30,7 @@ pub struct Lease {
     pub package_family: String,
     pub phase: Phase,
     pub bytes: u64,
+    pub threads: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +73,7 @@ pub struct AdmissionRequest {
     pub package_family: String,
     pub phase: Phase,
     pub predicted_bytes: u64,
+    pub threads: usize,
     pub priority: bool,
 }
 
@@ -106,7 +108,9 @@ pub fn evaluate_admission(
         return AdmissionDecision::Wait(WaitReason::PressureSqueeze);
     }
     let cpu_slots = budget.cpu_slots.max(1);
-    if active.len() >= cpu_slots {
+    let active_threads: usize = active.iter().map(|l| l.threads.max(1)).sum();
+    let req_threads = req.threads.max(1);
+    if active_threads.saturating_add(req_threads) > cpu_slots {
         return AdmissionDecision::Wait(WaitReason::CpuSlotsFull);
     }
     let reserved: u64 = active.iter().fold(0u64, |acc, l| acc.saturating_add(l.bytes));

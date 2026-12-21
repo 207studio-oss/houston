@@ -5,9 +5,9 @@ pub mod platform;
 pub mod process;
 
 pub use fs_ops::{
-    PlacementKind, clone_or_copy_new_inode, install_new_inode_atomic, is_executable_file,
-    os_bytes_to_path, path_to_os_bytes, remove_read_only_file, set_owner_writable, set_read_only,
-    unique_staging_path, write_atomic,
+    FileStamp, PlacementKind, clone_or_copy_new_inode, file_stamp, install_new_inode_atomic,
+    is_executable_file, os_bytes_to_path, path_to_os_bytes, remove_read_only_file,
+    set_owner_writable, set_read_only, unique_staging_path, write_atomic,
 };
 pub use lock::FileLock;
 pub use memory::{
@@ -136,5 +136,28 @@ mod tests {
         let p = host_profile();
         assert!(!p.os.is_empty());
         assert!(!p.arch.is_empty());
+    }
+
+    #[test]
+    fn file_stamp_detects_in_place_and_replacement_changes() {
+        let dir = temp_dir("stamp");
+        let path = dir.join("sample.rlib");
+        fs::write(&path, b"aaaa").unwrap();
+        let s1 = file_stamp(&path).unwrap();
+        assert_eq!(s1.size, 4);
+
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(&path, b"bbbb").unwrap();
+        let s2 = file_stamp(&path).unwrap();
+        assert_ne!(s1, s2);
+
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let staged = dir.join("staged.rlib");
+        fs::write(&staged, b"cccc").unwrap();
+        fs::rename(&staged, &path).unwrap();
+        let s3 = file_stamp(&path).unwrap();
+        assert_ne!(s2, s3);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

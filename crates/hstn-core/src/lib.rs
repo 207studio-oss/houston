@@ -308,6 +308,7 @@ mod tests {
             package_family: "demo".into(),
             phase: Phase::Front,
             predicted_bytes: 14 << 30,
+            threads: 1,
             priority: true,
         };
         assert_eq!(
@@ -320,12 +321,14 @@ mod tests {
             package_family: "demo".into(),
             phase: Phase::Front,
             bytes: 6 << 30,
+            threads: 1,
         }];
         let sibling_req = AdmissionRequest {
             unit: test_unit,
             package_family: "demo".into(),
             phase: Phase::Front,
             predicted_bytes: 7 << 30,
+            threads: 1,
             priority: true,
         };
         assert_eq!(
@@ -338,11 +341,21 @@ mod tests {
             package_family: "other".into(),
             phase: Phase::Back,
             predicted_bytes: 1 << 30,
+            threads: 1,
             priority: false,
         };
         assert_eq!(
             evaluate_admission(&budget, &active, &small_other),
             AdmissionDecision::Admit
+        );
+
+        let wide_other = AdmissionRequest {
+            threads: 4,
+            ..small_other
+        };
+        assert_eq!(
+            evaluate_admission(&budget, &active, &wide_other),
+            AdmissionDecision::Wait(WaitReason::CpuSlotsFull)
         );
     }
 
@@ -438,12 +451,14 @@ mod tests {
             package_family: "demo".into(),
             phase: Phase::Front,
             bytes: 256 << 20,
+            threads: 1,
         }];
         let req = AdmissionRequest {
             unit: unit_b,
             package_family: "other".into(),
             phase: Phase::Front,
             predicted_bytes: 256 << 20,
+            threads: 1,
             priority: true,
         };
         let idle_swap_budget = Budget {

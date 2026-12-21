@@ -6,7 +6,7 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use hstn_runtime::{CasStore, RssStore, live_host_budget};
-use hstn_sys::{host_profile, memory_snapshot, wait_with_maxrss};
+use hstn_sys::{host_profile, is_executable_file, memory_snapshot, wait_with_maxrss};
 
 const DEFAULT_CAP_BYTES: u64 = 8 << 30;
 
@@ -235,10 +235,19 @@ fn cmd_doctor(home: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn is_runnable_driver(path: &Path) -> bool {
+    path.is_file()
+        && is_executable_file(path)
+        && !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+}
+
 fn resolve_hstn_rustc() -> io::Result<PathBuf> {
     if let Some(driver) = std::env::var_os("HSTN_RUSTC").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(driver);
-        if path.is_file() {
+        if is_runnable_driver(&path) {
             return Ok(path);
         }
         return Err(io::Error::new(
@@ -258,13 +267,13 @@ fn resolve_hstn_rustc() -> io::Result<PathBuf> {
             )
         })?
         .join(format!("hstn-rustc{}", std::env::consts::EXE_SUFFIX));
-    if sibling.is_file() {
+    if is_runnable_driver(&sibling) {
         return Ok(sibling);
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         format!(
-            "hstn-rustc not found at {} and HSTN_RUSTC is unset (refusing to fall back to stock rustc)",
+            "executable hstn-rustc not found at {} and HSTN_RUSTC is unset (refusing to fall back to stock rustc)",
             sibling.display()
         ),
     ))
@@ -274,40 +283,83 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
     let mut no_reuse = false;
     let mut virtual_ws = false;
     let mut checksum_freshness = false;
-    let mut cargo_args: Vec<OsString> = Vec::with_capacity(args.len() + 2);
+    let mut fast_linker = false;
+    let mut backend = "llvm".to_string();
+    let mut cargo_args: Vec<OsString> = Vec::with_capacity(args.len() + 4);
     let mut parsing_hstn_flags = true;
-    for arg in args {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
         if parsing_hstn_flags {
             if arg == "--no-reuse" {
                 no_reuse = true;
+                i += 1;
                 continue;
             }
             if arg == "--virtual-ws" {
                 virtual_ws = true;
+                i += 1;
                 continue;
             }
             if arg == "--checksum-freshness" {
                 checksum_freshness = true;
+                i += 1;
+                continue;
+            }
+            if arg == "--fast-linker" {
+                fast_linker = true;
+                i += 1;
+                continue;
+            }
+            if let Some(s) = arg.to_str()
+                && let Some(val) = s.strip_prefix("--backend=")
+            {
+                backend = val.to_string();
+                i += 1;
+                continue;
+            }
+            if arg == "--backend" {
+                let Some(val) = args.get(i + 1).and_then(|v| v.to_str()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--backend requires llvm or cranelift",
+                    ));
+                };
+                backend = val.to_string();
+                i += 2;
                 continue;
             }
         }
         parsing_hstn_flags = false;
         cargo_args.push(arg.clone());
+        i += 1;
+    }
+    if !matches!(backend.as_str(), "llvm" | "cranelift") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported --backend={backend} (expected llvm or cranelift)"),
+        ));
     }
     if cargo_args.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: hstn cargo [--no-reuse] [--virtual-ws] [--checksum-freshness] <cargo-args...>",
+            "usage: hstn cargo [--no-reuse] [--virtual-ws] [--checksum-freshness] [--fast-linker] [--backend=llvm|cranelift] <cargo-args...>",
         ));
     }
 
+    let insert_at = cargo_args
+        .first()
+        .and_then(|a| a.to_str())
+        .is_some_and(|s| s.starts_with('+')) as usize;
+    let mut z_offset = insert_at;
     if checksum_freshness {
-        let insert_at = cargo_args
-            .first()
-            .and_then(|a| a.to_str())
-            .is_some_and(|s| s.starts_with('+')) as usize;
-        cargo_args.insert(insert_at, OsString::from("-Z"));
-        cargo_args.insert(insert_at + 1, OsString::from("checksum-freshness"));
+        cargo_args.insert(z_offset, OsString::from("-Z"));
+        cargo_args.insert(z_offset + 1, OsString::from("checksum-freshness"));
+        z_offset += 2;
+    }
+    if backend == "cranelift" {
+        cargo_args.insert(z_offset, OsString::from("-Z"));
+        cargo_args.insert(z_offset + 1, OsString::from("codegen-backend"));
     }
 
     let driver = resolve_hstn_rustc()?;
@@ -318,7 +370,12 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
     let mut cmd = Command::new(&cargo_bin);
     cmd.args(&cargo_args)
         .env("HSTN_HOME", home)
-        .env("RUSTC", &driver);
+        .env("RUSTC", &driver)
+        .env("CARGO_BUILD_RUSTC", &driver)
+        .env("RUSTC_WRAPPER", "")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
+        .env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "");
     if no_reuse {
         cmd.env("HSTN_NO_REUSE", "1");
     }
@@ -329,22 +386,30 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
         cmd.env("CARGO_UNSTABLE_CHECKSUM_FRESHNESS", "true")
             .env("CARGO_BUILD_FINGERPRINT", "content");
     }
+    if fast_linker {
+        cmd.env("HSTN_FAST_LINKER", "1");
+    }
+    if backend == "cranelift" {
+        cmd.env("CARGO_PROFILE_DEV_CODEGEN_BACKEND", "cranelift")
+            .env("CARGO_PROFILE_DEV_BUILD_OVERRIDE_CODEGEN_BACKEND", "llvm");
+    }
     let child = cmd.spawn()?;
     let res = wait_with_maxrss(child)?;
     eprintln!(
-        "hstn: {:.2} s · peak {} · reuse={} · virtual_ws={} · checksum={}",
+        "hstn: {:.2} s · peak {} · reuse={} · virtual_ws={} · checksum={} · backend={}",
         started.elapsed().as_secs_f64(),
         human_bytes(res.max_rss_bytes),
         if no_reuse { "off" } else { "on" },
         if virtual_ws { "on" } else { "off" },
-        if checksum_freshness { "on" } else { "off" }
+        if checksum_freshness { "on" } else { "off" },
+        backend
     );
     Ok(ExitCode::from(res.status.code().unwrap_or(1) as u8))
 }
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: hstn <status | du | gc [--cap SIZE] | doctor | verify | cargo [--no-reuse] [--virtual-ws] [--checksum-freshness] ARGS...>"
+        "usage: hstn <status | du | gc [--cap SIZE] | doctor | verify | cargo [--no-reuse] [--virtual-ws] [--checksum-freshness] [--fast-linker] [--backend=llvm|cranelift] ARGS...>"
     );
     ExitCode::from(2)
 }

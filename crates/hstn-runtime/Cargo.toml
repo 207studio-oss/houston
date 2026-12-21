@@ -9,4 +9,5 @@ publish.workspace = true
 blake3 = "1"
 hstn-core = { path = "../hstn-core" }
 hstn-sys = { path = "../hstn-sys" }
+memchr = "2"
 serde_json = "1"

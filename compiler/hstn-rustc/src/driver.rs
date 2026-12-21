@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 #[derive(Default)]
 struct TraceState {
     files: BTreeMap<PathBuf, Digest>,
-    absents: Vec<PathBuf>,
+    absents: BTreeSet<PathBuf>,
     envs: BTreeMap<String, Option<Digest>>,
-    outputs: Vec<PathBuf>,
+    outputs: BTreeSet<PathBuf>,
 }
 
 struct TracingLoader {
@@ -39,10 +39,10 @@ impl TracingLoader {
 impl FileLoader for TracingLoader {
     fn file_exists(&self, path: &Path) -> bool {
         let exists = self.inner.file_exists(path);
-        if !exists && let Ok(mut guard) = self.state.lock() {
+        if !exists {
             let abs = self.resolve(path);
-            if !guard.absents.contains(&abs) {
-                guard.absents.push(abs);
+            if let Ok(mut guard) = self.state.lock() {
+                guard.absents.insert(abs);
             }
         }
         exists
@@ -50,20 +50,20 @@ impl FileLoader for TracingLoader {
 
     fn read_file(&self, path: &Path) -> io::Result<String> {
         let content = self.inner.read_file(path)?;
+        let abs = self.resolve(path);
+        let digest = Digest::hash_bytes(content.as_bytes());
         if let Ok(mut guard) = self.state.lock() {
-            guard
-                .files
-                .insert(self.resolve(path), Digest::hash_bytes(content.as_bytes()));
+            guard.files.insert(abs, digest);
         }
         Ok(content)
     }
 
     fn read_binary_file(&self, path: &Path) -> io::Result<Arc<[u8]>> {
         let bytes = self.inner.read_binary_file(path)?;
+        let abs = self.resolve(path);
+        let digest = Digest::hash_bytes(&bytes);
         if let Ok(mut guard) = self.state.lock() {
-            guard
-                .files
-                .insert(self.resolve(path), Digest::hash_bytes(&bytes));
+            guard.files.insert(abs, digest);
         }
         Ok(bytes)
     }
@@ -104,9 +104,7 @@ impl Callbacks for TracingCallbacks {
                 } else {
                     self.cwd.join(p)
                 };
-                if !guard.outputs.contains(&abs) {
-                    guard.outputs.push(abs);
-                }
+                guard.outputs.insert(abs);
             }
         }
         Compilation::Continue

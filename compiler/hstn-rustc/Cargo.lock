@@ -75,6 +75,7 @@ dependencies = [
  "blake3",
  "hstn-core",
  "hstn-sys",
+ "memchr",
  "serde_json",
 ]
 
@@ -86,6 +87,7 @@ dependencies = [
  "hstn-core",
  "hstn-runtime",
  "hstn-sys",
+ "memchr",
  "serde_json",
 ]
 

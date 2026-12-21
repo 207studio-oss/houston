@@ -12,6 +12,8 @@ use hstn_sys::{
     FileLock, PlacementKind, clone_or_copy_new_inode, install_new_inode_atomic, os_bytes_to_path,
     remove_read_only_file, set_read_only, unique_staging_path, write_atomic,
 };
+use memchr::memmem;
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StoreUsage {
@@ -128,6 +130,49 @@ impl CasStore {
             }
         }
         Ok(digest)
+    }
+
+    pub fn put_file_and_scan<T: Copy + Eq>(
+        &self,
+        src: &Path,
+        needles: &[(T, Vec<u8>)],
+    ) -> io::Result<(Digest, Vec<T>)> {
+        let staging_dir = self.root.join("blobs").join(".staging");
+        fs::create_dir_all(&staging_dir)?;
+        let staged = unique_staging_path(&staging_dir);
+        if let Err(err) = clone_or_copy_new_inode(src, &staged) {
+            let _ = fs::remove_file(&staged);
+            return Err(err);
+        }
+        let scanned = scan_file_streaming(&staged, needles);
+        let (digest, matched) = match scanned {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = fs::remove_file(&staged);
+                return Err(err);
+            }
+        };
+        let dst = self.blob_path(&digest);
+        if dst.is_file() {
+            if self.verify_blob(&digest) {
+                let _ = fs::remove_file(&staged);
+                return Ok((digest, matched));
+            }
+            let _ = remove_read_only_file(&dst);
+        }
+        let parent = dst.parent().unwrap_or(&self.root);
+        fs::create_dir_all(parent)?;
+        if let Err(err) = set_read_only(&staged) {
+            let _ = fs::remove_file(&staged);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&staged, &dst) {
+            let _ = fs::remove_file(&staged);
+            if !self.verify_blob(&digest) {
+                return Err(err);
+            }
+        }
+        Ok((digest, matched))
     }
 
     pub fn read_blob(&self, digest: &Digest) -> io::Result<Vec<u8>> {
@@ -299,6 +344,12 @@ impl CasStore {
             for entry in view.entries() {
                 pinned.insert(entry.blob);
             }
+        }
+        for digest in self.scan_session_blobs() {
+            pinned.insert(digest);
+        }
+        for digest in self.scan_buildscript_blobs() {
+            pinned.insert(digest);
         }
 
         struct GenEntry {
@@ -491,6 +542,126 @@ impl CasStore {
         }
         out
     }
+
+    fn scan_session_blobs(&self) -> Vec<Digest> {
+        let mut out = Vec::new();
+        let dir = self.root.join("sessions");
+        let Ok(shards) = fs::read_dir(&dir) else {
+            return out;
+        };
+        for shard in shards.filter_map(Result::ok) {
+            let Ok(files) = fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for file in files.filter_map(Result::ok) {
+                let path = file.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("sess") {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&path)
+                    && let Ok(sess) = decode_session(&bytes)
+                {
+                    out.push(sess.depgraph);
+                    out.push(sess.qcache);
+                    out.extend(sess.products);
+                }
+            }
+        }
+        out
+    }
+
+    fn scan_buildscript_blobs(&self) -> Vec<Digest> {
+        let mut out = Vec::new();
+        let dir = self.root.join("buildscripts");
+        let Ok(shards) = fs::read_dir(&dir) else {
+            return out;
+        };
+        for shard in shards.filter_map(Result::ok) {
+            let Ok(keys) = fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for key_dir in keys.filter_map(Result::ok) {
+                let Ok(entries) = fs::read_dir(key_dir.path()) else {
+                    continue;
+                };
+                for entry in entries.filter_map(Result::ok) {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let Ok(bytes) = fs::read(&path) else {
+                        continue;
+                    };
+                    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+                        continue;
+                    };
+                    if let Some(res_hex) = doc["result"].as_str()
+                        && let Ok(res_digest) = Digest::from_hex(res_hex)
+                    {
+                        out.push(res_digest);
+                        if let Ok(res_bytes) = fs::read(self.blob_path(&res_digest))
+                            && let Ok(res_doc) = serde_json::from_slice::<Value>(&res_bytes)
+                            && let Some(items) = res_doc["out"].as_array()
+                        {
+                            for item in items {
+                                if let Some(bhex) = item["blob"].as_str()
+                                    && let Ok(bd) = Digest::from_hex(bhex)
+                                {
+                                    out.push(bd);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+pub fn scan_file_streaming<T: Copy + Eq>(
+    path: &Path,
+    needles: &[(T, Vec<u8>)],
+) -> io::Result<(Digest, Vec<T>)> {
+    let finders: Vec<(T, memmem::Finder<'_>)> = needles
+        .iter()
+        .filter(|(_, b)| !b.is_empty())
+        .map(|(tag, b)| (*tag, memmem::Finder::new(b)))
+        .collect();
+    let max_needle = needles
+        .iter()
+        .map(|(_, b)| b.len())
+        .max()
+        .unwrap_or(0);
+    let overlap = max_needle.saturating_sub(1);
+
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; overlap + 64 * 1024];
+    let mut carry = 0usize;
+    let mut matched: Vec<T> = Vec::new();
+    loop {
+        let n = file.read(&mut buf[carry..])?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[carry..carry + n]);
+        if !finders.is_empty() {
+            let window = &buf[..carry + n];
+            for (tag, finder) in &finders {
+                if !matched.contains(tag) && finder.find(window).is_some() {
+                    matched.push(*tag);
+                }
+            }
+        }
+        if overlap > 0 {
+            let total = carry + n;
+            let keep = total.min(overlap);
+            buf.copy_within(total - keep..total, 0);
+            carry = keep;
+        }
+    }
+    Ok((Digest::from_bytes(*hasher.finalize().as_bytes()), matched))
 }
 
 pub fn hash_file_streaming(path: &Path) -> io::Result<Digest> {

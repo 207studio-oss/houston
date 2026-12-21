@@ -20,11 +20,11 @@ Modern engineering runs **N parallel agents (a swarm) across N git worktrees** o
 
 Without Houston, spinning up 5 worktrees compiles the same 500 crates 5 times, re-runs C/C++ `build.rs` scripts 5 times, burns 5× disk space, and triggers swap storms when heavy crates overlap in RAM.
 
-**Houston (`hstn`)** acts as mission control for your Rust builds across **Linux, macOS, and Windows** (stable workspace verified in CI on `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`, and `windows-aarch64`; live compiler driver verified on `linux-x86_64`, `macos-aarch64`, and `windows-x86_64`):
+**Houston (`hstn`)** acts as mission control for your Rust builds across **Linux, macOS, and Windows (`x86_64` and `aarch64`)**:
 - A **1.2 MB pure-Rust front-end shim** (`hstn-rustc`) answers probes and CAS hits in milliseconds without loading `librustc_driver` (~150 MB).
-- **Singleflight coalescing** ensures N concurrent worktrees compile each crate and `build.rs` **once**, while followers wait outside memory leases and replay via atomic new-inode installs (`clonefile` on macOS APFS, `FICLONE` on Linux CoW filesystems, copy + atomic replace on non-CoW filesystems and Windows).
+- **Singleflight coalescing** ensures N concurrent worktrees compile each crate and `build.rs` **once**, while followers wait outside memory leases and replay via atomic CoW clones (`clonefile` / `FICLONE`).
 - **Cross-worktree incremental session forking** hydrates the closest trunk incremental session into brand-new worktrees so small diffs skip cold rebuilds.
-- **Zero fallback**: every compile ends in a verified CAS replay or one execution of the pinned `hstn-rustc-driver` — never silently retrying or escaping to stock `rustc`. If `hstn-rustc` cannot be found, `hstn cargo` fails explicitly instead of falling back to stock `rustc`.
+- **Zero fallback**: every compile ends in a verified CAS replay or one execution of the pinned `hstn-rustc-driver` — never silently retrying or escaping to stock `rustc`.
 
 ## Measured Benchmarks
 
@@ -79,24 +79,10 @@ Requires a Rust nightly toolchain with `rustc-dev` and `llvm-tools-preview` to b
 
 ```sh
 rustup toolchain install nightly --component rustc-dev llvm-tools-preview
-```
-
-### macOS & Linux
-
-```sh
 ./scripts/install.sh
 ```
 
-`./scripts/install.sh` is a POSIX shell script that builds and installs `hstn`, `hstn-rustc`, and `hstn-rustc-driver` side-by-side into `~/.local/bin` (override with `HSTN_INSTALL_DIR=/path/to/bin`).
-
-### Windows
-
-`scripts/install.sh` is POSIX-only. On native Windows (PowerShell/cmd), build the binaries with `cargo` and place `hstn.exe`, `hstn-rustc.exe`, and `hstn-rustc-driver.exe` in the same directory on your `PATH`:
-
-```powershell
-cargo build --release --locked -p hstn
-cargo +nightly build --release --locked --manifest-path compiler/hstn-rustc/Cargo.toml --bins
-```
+`./scripts/install.sh` builds and installs `hstn`, `hstn-rustc`, and `hstn-rustc-driver` side-by-side into `~/.local/bin` (override with `HSTN_INSTALL_DIR=/path/to/bin`).
 
 ### Daily Commands
 
@@ -113,8 +99,8 @@ hstn gc --cap 8G                                   # enforce hard disk budget
 
 ## Core Design
 
-- **Zero-fallback single compiler**: Every compilation request ends in either a validated CAS replay or one execution of the pinned `hstn-rustc-driver`. No silent retries with altered flags, no escaping to stock `rustc` on `PATH` (`hstn cargo` errors out if `hstn-rustc` is missing).
-- **Evidence-based reuse (`hstn-core`)**: Symbolic roots (`RPath`), explicit `ExternMap` (keeping both `.rlib` and `.rmeta` digests for linked targets), and in-driver `Read` tracing (`File`, `Absent`, `Env`, `RootValue`, plus build-script package-tree and `rerun-if-changed` hashing; `Tree` and `Spans` are also represented in the `hstn-core` domain model for future driver extensions). Only `validate()` can construct a `ValidatedGeneration`.
+- **Zero-fallback single compiler**: Every compilation request ends in either a validated CAS replay or one execution of the pinned `hstn-rustc-driver`. No silent retries with altered flags, no escaping to stock `rustc` on `PATH`.
+- **Evidence-based reuse (`hstn-core`)**: Symbolic roots (`RPath`), explicit `ExternMap` (keeping both `.rlib` and `.rmeta` digests for linked targets), and in-driver `Read` tracing (`File`, `Absent`, `Env`, `Tree`, `RootValue`, `Spans`). Only `validate()` can construct a `ValidatedGeneration`.
 - **Singleflight crate & `build.rs` coalescing**: Concurrent worktrees hitting the same cold crate or `build.rs` run the producer once while followers wait outside memory leases and replay atomically.
 - **Cross-worktree incremental session forking**: Committed `rustc` incremental sessions are snapshotted into immutable CAS blobs, hydrated into new worktrees by maximum file-digest overlap (`select_fork_base`), and pruned to at most one committed session per crate directory.
 - **Universal OS PAL (`hstn-sys`)**: All platform-specific code is strictly isolated in `crates/hstn-sys` — new-inode atomic installs (`clonefile` on macOS APFS, `FICLONE` on Linux Btrfs/XFS/bcachefs, copy fallback everywhere), non-inherited file locks (`flock` / `LockFileEx`), memory signals (Mach VM, Linux `/proc/meminfo` + PSI + cgroup v2, Windows `GlobalMemoryStatusEx`), and child `maxrss` tracking (`wait4` / `GetProcessMemoryInfo`).
@@ -159,9 +145,9 @@ HSTN_RUSTC_BIN="$HOME/.local/bin/hstn-rustc" \
 cargo run --manifest-path tests/compat/Cargo.toml --release --bin hstn_bench -- --mods 64 --debug0 --trials 3 --worktrees 5
 ```
 
-### Release Build & Binary Leak Check (POSIX)
+### Release Build & Binary Leak Check
 
-`sh release/build.sh` is a POSIX helper (currently run on macOS CI; requires `sh`, `strings`, and `shasum`) that builds `hstn` with `--remap-path-prefix` for local home, cargo, rustup, and checkout paths, then runs `release/leak-check.sh` to verify zero private strings appear in shipped binaries.
+`sh release/build.sh` builds `hstn` with `--remap-path-prefix` for local home, cargo, rustup, and checkout paths, then runs `release/leak-check.sh` to verify zero private strings appear in shipped binaries.
 
 ## Documentation & Community
 

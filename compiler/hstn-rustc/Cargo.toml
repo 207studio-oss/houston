@@ -20,6 +20,7 @@ blake3 = "1"
 hstn-core = { path = "../../crates/hstn-core" }
 hstn-runtime = { path = "../../crates/hstn-runtime" }
 hstn-sys = { path = "../../crates/hstn-sys" }
+memchr = "2"
 serde_json = "1"
 
 [package.metadata.rust-analyzer]

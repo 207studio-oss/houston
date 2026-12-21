@@ -1,9 +1,11 @@
+pub mod digest_cache;
 pub mod leases;
 pub mod oracle;
 pub mod session;
 pub mod singleflight;
 pub mod store;
 
+pub use digest_cache::DigestCache;
 pub use leases::{LeaseGuard, LeaseTable, RssStore, live_host_budget};
 pub use oracle::{FsOracle, RootBindings, hash_tree};
 pub use session::{
@@ -11,7 +13,9 @@ pub use session::{
     prune_incremental_sessions, snapshot_incremental_session,
 };
 pub use singleflight::{ProducerGuard, SingleflightOutcome, enter_singleflight, lookup_validated};
-pub use store::{CasStore, GcReport, IntegrityReport, StoreUsage, hash_file_streaming};
+pub use store::{
+    CasStore, GcReport, IntegrityReport, StoreUsage, hash_file_streaming, scan_file_streaming,
+};
 
 #[cfg(test)]
 mod tests {
@@ -311,6 +315,7 @@ mod tests {
             package_family: "monolith".into(),
             phase: Phase::Front,
             predicted_bytes: 6 << 30,
+            threads: 1,
             priority: true,
         };
         let test_req = AdmissionRequest {
@@ -318,6 +323,7 @@ mod tests {
             package_family: "monolith".into(),
             phase: Phase::Front,
             predicted_bytes: 7 << 30,
+            threads: 1,
             priority: true,
         };
 
@@ -444,6 +450,66 @@ mod tests {
         assert_eq!(prune_incremental_sessions(&inc_a, "demo", 1), 1);
         assert!(!sess_a1.exists());
         assert!(sess_a2.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_file_and_scan_catches_chunk_boundary_taint_and_gc_pins_sessions() {
+        let dir = temp_dir("cow-scan");
+        let store = CasStore::open(dir.join("store")).unwrap();
+        let needle = b"hstn-boundary-secret-root-path";
+        let mut payload = vec![b'x'; 64 * 1024 - 10];
+        payload.extend_from_slice(needle);
+        payload.extend_from_slice(&vec![b'y'; 4096]);
+        let src = dir.join("big.rlib");
+        fs::write(&src, &payload).unwrap();
+
+        let (digest, tainted) = store
+            .put_file_and_scan(&src, &[(Root::Target, needle.to_vec())])
+            .unwrap();
+        assert_eq!(digest, Digest::hash_bytes(&payload));
+        assert_eq!(tainted, vec![Root::Target]);
+        assert!(store.verify_blob(&digest));
+
+        let dg = store.put_bytes(b"session-dg").unwrap();
+        let qc = store.put_bytes(b"session-qc").unwrap();
+        let sess = Session {
+            base: None,
+            depgraph: dg,
+            qcache: qc,
+            products: vec![digest],
+        };
+        store.publish_session(&sess).unwrap();
+        let report = store.gc(0, &[]).unwrap();
+        assert_eq!(report.removed_blobs, 0);
+        assert!(store.has_blob(&digest));
+        assert!(store.has_blob(&dg));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn digest_cache_invalidates_same_size_and_inode_replacement() {
+        let dir = temp_dir("digest-cache");
+        let cache = DigestCache::open(&dir.join("store"));
+        let target = dir.join("libdep.rlib");
+        fs::write(&target, b"12345678").unwrap();
+        let d1 = cache.hash_file(&target).unwrap();
+        assert_eq!(d1, Digest::hash_bytes(b"12345678"));
+
+        thread::sleep(Duration::from_millis(25));
+        fs::write(&target, b"abcdefgh").unwrap();
+        let d2 = cache.hash_file(&target).unwrap();
+        assert_eq!(d2, Digest::hash_bytes(b"abcdefgh"));
+        assert_ne!(d1, d2);
+
+        let staged = dir.join("libdep.new");
+        fs::write(&staged, b"ABCDEFGH").unwrap();
+        fs::rename(&staged, &target).unwrap();
+        let d3 = cache.hash_file(&target).unwrap();
+        assert_eq!(d3, Digest::hash_bytes(b"ABCDEFGH"));
+        assert_ne!(d2, d3);
 
         let _ = fs::remove_dir_all(&dir);
     }
