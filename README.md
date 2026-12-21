@@ -90,7 +90,8 @@ rustup toolchain install nightly --component rustc-dev llvm-tools-preview
 hstn doctor                                        # inspect host RAM/pressure, cargo config warnings
 hstn status                                        # show live store size, blobs, sessions, RSS peaks
 hstn cargo build                                   # drop-in Cargo run via Houston
-hstn cargo --virtual-ws --checksum-freshness test  # cross-worktree virtual root + content freshness
+hstn cargo --backend=cranelift build               # fast opt-in Cranelift dev backend (beats cold stock LLVM)
+hstn cargo --virtual-ws --checksum-freshness +nightly test  # cross-worktree virtual root + nightly content freshness
 hstn cargo --no-reuse check                        # uncached debug run on the exact same driver
 hstn du                                            # disk usage breakdown
 hstn verify                                        # verify BLAKE3 integrity of every cached blob
@@ -152,7 +153,7 @@ cargo run --manifest-path tests/compat/Cargo.toml --release --bin hstn_bench -- 
 ## Documentation & Community
 
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — full benchmark methodology, hardware specs, and caveats
-- [CHANGELOG.md](CHANGELOG.md) — release history (`v0.1.0`)
+- [CHANGELOG.md](CHANGELOG.md) — release history (`v0.2.0`)
 - [CONTRIBUTING.md](CONTRIBUTING.md) — architecture boundaries, mutation-test rule, and PR checklist
 - [SECURITY.md](SECURITY.md) — private vulnerability reporting
 

@@ -21,6 +21,13 @@ A real-world 36-member Rust workspace containing a 218k-LOC monolith crate, heav
 | `cargo build --lib` — 2nd worktree (full LLVM) | 143.79 s | **4.83 s** | **29.8×** | 544/546 crates hit (99.6%), 42/42 `build.rs` hit (100%) |
 | `cargo build --lib` — 3rd worktree, 1-file edit | 143.79 s | **60.18 s** | **2.4×** | 543/546 crates hit, 42/42 `build.rs` hit (`incremental=false` host config) |
 
+### v0.2.0 Cold-Build & Streaming Pipelining Re-Measurement (`-j 10`, `CARGO_INCREMENTAL=0`, `--offline --locked`)
+
+| Workload | Stock Cargo (cold) | Houston LLVM (100% cold) | Houston Cranelift (100% cold) | Houston LLVM (2nd worktree warm) |
+| :--- | ---: | ---: | ---: | ---: |
+| `cargo check` (552 crates, 42 `build.rs`) | 59.09 s | 86.04 s | — | **2.34 s (25.3×)** |
+| `cargo build --lib` (552 crates, 42 `build.rs`) | 98.29 s | 105.17 s | **87.37 s (1.13× faster than Stock cold)** | **3.89 s (25.3×)** |
+
 ### Key Dogfooding Findings That Unlocked These Numbers
 
 1. **macOS `proc-macro` `LC_ID_DYLIB` cascade**: Apple `ld` embeds the absolute output path into every `proc-macro` `.dylib` by default, causing a 60-crate domino miss (`48.13 s`) across worktrees. Passing `-Wl,-install_name,@rpath/lib<crate>.dylib` for `ObjectFormat::MachO` proc-macros eliminated the cascade and dropped `cargo check` from `48.13 s` to `4.76 s`.

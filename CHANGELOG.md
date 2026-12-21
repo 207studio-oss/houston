@@ -2,6 +2,21 @@
 
 All notable changes to Houston (`hstn`) are documented in this file.
 
+## [0.2.0] - 2026-12-21
+
+### Added
+- **Real-time streaming driver transport**: Line-atomic `stderr` pumping and 32 KiB `stdout` streaming in `hstn-rustc` restore Cargo `.rmeta` pipelining while draining pipes safely past `BrokenPipe`.
+- **Single-pass CoW CAS ingest & `DigestCache`**: `CasStore::put_file_and_scan` combines CoW staging (`clonefile`/`FICLONE`/copy), 64 KiB streaming BLAKE3 hashing, and overlapping `memchr::memmem` chunk-boundary taint scanning; sharded 88-byte `DigestCache` accelerates repeated `--extern` and linker/native-lib hashing with `dev`/`ino`/`size`/`mtime_ns`/`ctime_ns` validation.
+- **Thread-aware scheduling & dynamic tail `-Z threads` boosting**: `LeaseTable` accounts for active thread budgets (`Σ threads ≤ cpu_slots`) with a 15 s starvation guard and 10% `RssStore` write throttling; low-concurrency tail workspace crates automatically boost `-Z threads` (overridable via `HSTN_TAIL_THREADS`).
+- **Opt-in fast cold-build CLI flags**: `hstn cargo --backend=cranelift` (keeping proc-macros/build scripts on LLVM for consistency) and `--fast-linker` (explicit opt-in, zero silent fallback).
+- **Real linker & native static-bundle keying**: `ProbeSpec` hashes resolved explicit/`PATH` linkers, linker environment signals, and `-l static=` native archives while fixing `--test`/`--emit` `is_linked` classification.
+- **Expanded live verification**: 35 live `tests/compat` tests (5 new regressions covering `NUM_JOBS`, native static archive mutation, tail-thread boost reuse, linker replacement/`PATH` switches, and Cranelift/LLVM cache isolation) plus 28 workspace tests and 5 driver unit tests.
+
+### Fixed
+- **Zero-fallback CLI enforcement**: `hstn cargo` validates that `hstn-rustc` is executable and neutralizes inherited/configured `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC*`, and `RUSTC_WORKSPACE_WRAPPER` overrides.
+- **GC blob pinning**: `CasStore::gc()` now pins incremental session blobs and build-script result/output blobs, and `ingest_traced_compile` holds a shared GC lease during publication.
+- **Windows & CI portability**: Windows `LockFileEx` byte offset (`0x4000_0000`) + lock-before-remove `LeaseGuard::drop`, Windows verbatim/JSON-escaped (`_ESC`) path tokenization & restoration, Windows COFF driver `PATH` propagation, Windows Clippy compliance, and `macos-15` CI matrix.
+
 ## [0.1.0] - 2026-12-21
 
 ### Added
