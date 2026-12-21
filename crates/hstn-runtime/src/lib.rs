@@ -486,11 +486,151 @@ mod tests {
             products: vec![digest],
         };
         store.publish_session(&sess).unwrap();
-        let report = store.gc(0, &[]).unwrap();
-        assert_eq!(report.removed_blobs, 0);
+        let orphan = store.put_bytes(b"unreferenced-orphan").unwrap();
+        let under_cap = store.gc(1 << 20, &[]).unwrap();
+        assert_eq!(under_cap.removed_sessions, 0);
+        assert_eq!(under_cap.removed_blobs, 1);
+        assert!(!store.has_blob(&orphan));
         assert!(store.has_blob(&digest));
         assert!(store.has_blob(&dg));
 
+        let over_cap = store.gc(0, &[]).unwrap();
+        assert_eq!(over_cap.removed_sessions, 1);
+        assert!(!store.has_blob(&digest));
+        assert!(!store.has_blob(&dg));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_evicts_old_sessions_buildscripts_and_generations_sharing_empty_blob() {
+        let dir = temp_dir("gc-lru-all-roots");
+        let store = CasStore::open(dir.join("store")).unwrap();
+        let unit = sample_unit("demo", TargetKind::Lib).unit_id();
+
+        let empty_blob = store.put_bytes(b"").unwrap();
+        let sess_big = store.put_bytes(&vec![0x11; 32 * 1024]).unwrap();
+        let sess_dg = store.put_bytes(b"dg-old").unwrap();
+        let sess_qc = store.put_bytes(b"qc-old").unwrap();
+        let inc = dir.join("inc");
+        let sdir = inc.join("demo-hash").join("s-0001-aaaa-final");
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(sdir.join("dep-graph.bin"), b"dg-old").unwrap();
+        fs::write(sdir.join("query-cache.bin"), b"qc-old").unwrap();
+        fs::write(sdir.join("big.o"), vec![0x11; 32 * 1024]).unwrap();
+        fs::write(sdir.join("empty.bin"), b"").unwrap();
+        let sid = snapshot_incremental_session(&store, &inc, "demo", unit, BTreeMap::new())
+            .unwrap()
+            .unwrap();
+        assert!(store.has_blob(&sess_big));
+        assert!(store.has_blob(&sess_dg));
+        assert!(store.has_blob(&sess_qc));
+
+        let bs_big = store.put_bytes(&vec![0x22; 32 * 1024]).unwrap();
+        let bs_res_doc = serde_json::json!({
+            "out": [
+                { "blob": bs_big.to_hex() },
+                { "blob": empty_blob.to_hex() }
+            ]
+        });
+        let bs_res = store
+            .put_bytes(&serde_json::to_vec(&bs_res_doc).unwrap())
+            .unwrap();
+        let bs_key_dir = store.root().join("buildscripts").join("aa").join("key1");
+        fs::create_dir_all(&bs_key_dir).unwrap();
+        let bs_json = bs_key_dir.join("entry.json");
+        fs::write(
+            &bs_json,
+            serde_json::to_vec(&serde_json::json!({ "result": bs_res.to_hex() })).unwrap(),
+        )
+        .unwrap();
+
+        let old_gen_blob = store.put_bytes(&vec![0x33; 32 * 1024]).unwrap();
+        let old_diag = store.put_bytes(b"old-diag").unwrap();
+        let old_gen = Generation {
+            probe: ProbeSpec {
+                bundle: Digest::hash_bytes(b"b"),
+                host: "h".into(),
+                linker_id: Digest::hash_bytes(b"l"),
+                unit_id: sample_unit("old_crate", TargetKind::Lib).unit_id(),
+                args: vec![],
+                externs: ExternMap::default(),
+            }
+            .probe_id(),
+            reads: vec![],
+            interface: Interface { rmeta: old_gen_blob },
+            body: Body {
+                members: vec![ArchiveMember {
+                    name: "libold.rmeta".into(),
+                    digest: old_gen_blob,
+                }],
+                spans: empty_blob,
+                debug: vec![],
+            },
+            diagnostics: old_diag,
+            session: Some(sid),
+            debug_roots: vec![],
+        };
+        store.publish_generation(&old_gen).unwrap();
+
+        thread::sleep(Duration::from_millis(30));
+
+        let new_gen_blob = store.put_bytes(&vec![0x44; 8 * 1024]).unwrap();
+        let new_diag = store.put_bytes(b"new-diag").unwrap();
+        let new_gen = Generation {
+            probe: ProbeSpec {
+                bundle: Digest::hash_bytes(b"b"),
+                host: "h".into(),
+                linker_id: Digest::hash_bytes(b"l"),
+                unit_id: sample_unit("new_crate", TargetKind::Lib).unit_id(),
+                args: vec![],
+                externs: ExternMap::default(),
+            }
+            .probe_id(),
+            reads: vec![],
+            interface: Interface { rmeta: new_gen_blob },
+            body: Body {
+                members: vec![ArchiveMember {
+                    name: "libnew.rmeta".into(),
+                    digest: new_gen_blob,
+                }],
+                spans: empty_blob,
+                debug: vec![],
+            },
+            diagnostics: new_diag,
+            session: None,
+            debug_roots: vec![],
+        };
+        store.publish_generation(&new_gen).unwrap();
+
+        let cap = 16 * 1024;
+        let report = store.gc(cap, &[]).unwrap();
+        assert!(
+            report.bytes_after <= cap,
+            "bytes_after={} exceeded cap={cap}",
+            report.bytes_after
+        );
+        assert_eq!(report.removed_sessions, 1);
+        assert_eq!(report.removed_buildscripts, 1);
+        assert_eq!(report.removed_generations, 1);
+        assert!(!store.has_blob(&sess_big));
+        assert!(!store.has_blob(&bs_big));
+        assert!(!store.has_blob(&old_gen_blob));
+        assert!(store.has_blob(&new_gen_blob));
+        assert!(store.has_blob(&empty_blob));
+        assert!(!bs_json.exists());
+        let fork_json = store
+            .root()
+            .join("sessions")
+            .join("index")
+            .join(&unit.0.to_hex()[..2])
+            .join(unit.0.to_hex())
+            .join(format!("{}.json", sid.0.to_hex()));
+        assert!(!fork_json.exists());
+
+        let integrity = store.verify_integrity().unwrap();
+        assert!(integrity.corrupt_blobs.is_empty());
+        assert!(integrity.corrupt_generations.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

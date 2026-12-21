@@ -163,10 +163,12 @@ fn cmd_gc(home: &Path, args: &[OsString]) -> io::Result<()> {
     let store = CasStore::open(home.to_path_buf())?;
     let report = store.gc(cap, &[])?;
     println!(
-        "hstn gc: {} -> {} · {} generations, {} blobs removed · cap {}",
+        "hstn gc: {} -> {} · {} generations, {} sessions, {} buildscripts, {} blobs removed · cap {}",
         human_bytes(report.bytes_before),
         human_bytes(report.bytes_after),
         report.removed_generations,
+        report.removed_sessions,
+        report.removed_buildscripts,
         report.removed_blobs,
         human_bytes(cap)
     );
@@ -222,6 +224,14 @@ fn cmd_doctor(home: &Path) -> io::Result<()> {
         usage.generation_count,
         rss.entry_count()
     );
+    let cap = configured_cap();
+    if usage.blob_bytes > cap {
+        println!(
+            "  warning: store ({}) exceeds cap ({}); run `hstn gc` to reclaim space",
+            human_bytes(usage.blob_bytes),
+            human_bytes(cap)
+        );
+    }
     match RemoteConfig::from_env() {
         None => println!("  remote: disabled"),
         Some(Err(err)) => println!("  remote: invalid ({err})"),

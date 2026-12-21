@@ -2,6 +2,13 @@
 
 All notable changes to Houston (`hstn`) are documented in this file.
 
+## [0.3.1] - 2026-12-22
+
+### Fixed
+- **LRU cap enforcement in `CasStore::gc()`**: Previously `gc()` placed all `sessions` and `buildscripts` blobs into the permanent `pinned` set and pinned any generation sharing a single blob (including the empty 0-byte `spans` blob), causing `hstn gc --cap <SIZE>` to evict 0 entries on active stores. `gc()` now reserves permanent pinning strictly for explicit `active_roots` and saved `views` (matching `rmeta`/`members`/`debug`/`debug_roots`, never empty `spans`), while reference-counting and LRU-evicting `sessions` (with dead fork-index cleanup), `buildscripts`, and `generations` down to 80% of cap whenever store usage exceeds cap.
+- **Session snapshot & hydration GC lease safety**: `snapshot_incremental_session` and `hydrate_best_fork_session` now acquire `shared_gc_lease()` so concurrent `hstn gc` cannot race with in-flight incremental session operations.
+- **CLI diagnostics**: `hstn gc` reports removed `sessions` and `buildscripts` counts alongside `generations` and `blobs`, and `hstn doctor` warns when store size exceeds `HSTN_CAP`.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added

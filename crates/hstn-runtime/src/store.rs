@@ -29,6 +29,8 @@ pub struct GcReport {
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub removed_generations: usize,
+    pub removed_sessions: usize,
+    pub removed_buildscripts: usize,
     pub removed_blobs: usize,
 }
 
@@ -380,27 +382,30 @@ impl CasStore {
         let blobs = self.scan_blobs()?;
         let bytes_before: u64 = blobs.values().map(|(_, sz)| *sz).sum();
 
-        let mut pinned: BTreeSet<Digest> = active_roots.iter().copied().collect();
+        let mut hard_pinned: BTreeSet<Digest> = active_roots.iter().copied().collect();
         for view in self.scan_views() {
             for entry in view.entries() {
-                pinned.insert(entry.blob);
+                hard_pinned.insert(entry.blob);
             }
         }
-        for digest in self.scan_session_blobs() {
-            pinned.insert(digest);
-        }
-        for digest in self.scan_buildscript_blobs() {
-            pinned.insert(digest);
+
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum GcRootKind {
+            Session(SessionId),
+            BuildScript,
+            Generation,
         }
 
-        struct GenEntry {
+        struct GcRoot {
+            kind: GcRootKind,
             mtime: SystemTime,
             path: PathBuf,
             blobs: Vec<Digest>,
             pinned: bool,
         }
 
-        let mut gens: Vec<GenEntry> = Vec::new();
+        let mut roots: Vec<GcRoot> = Vec::new();
+
         for (mtime, path) in self.scan_generation_files()? {
             let Ok(bytes) = fs::read(&path) else {
                 continue;
@@ -409,23 +414,52 @@ impl CasStore {
                 let _ = fs::remove_file(&path);
                 continue;
             };
-            let req = generation.required_blobs();
-            let is_pinned = req.iter().any(|b| pinned.contains(b));
-            gens.push(GenEntry {
+            let is_pinned = generation_is_hard_pinned(&generation, &hard_pinned);
+            let unique_blobs: Vec<Digest> = generation
+                .required_blobs()
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            roots.push(GcRoot {
+                kind: GcRootKind::Generation,
                 mtime,
                 path,
-                blobs: req,
+                blobs: unique_blobs,
                 pinned: is_pinned,
             });
         }
-        gens.sort_by_key(|g| g.mtime);
+
+        let mut live_sessions: BTreeSet<SessionId> = BTreeSet::new();
+        for (mtime, path, id, sess_blobs) in self.scan_session_entries() {
+            live_sessions.insert(id);
+            roots.push(GcRoot {
+                kind: GcRootKind::Session(id),
+                mtime,
+                path,
+                blobs: sess_blobs,
+                pinned: false,
+            });
+        }
+
+        for (mtime, path, bs_blobs) in self.scan_buildscript_entries() {
+            roots.push(GcRoot {
+                kind: GcRootKind::BuildScript,
+                mtime,
+                path,
+                blobs: bs_blobs,
+                pinned: false,
+            });
+        }
+
+        roots.sort_by_key(|r| (r.mtime, r.kind));
 
         let mut refcounts: BTreeMap<Digest, usize> = BTreeMap::new();
-        for b in &pinned {
+        for b in &hard_pinned {
             *refcounts.entry(*b).or_insert(0) += 1;
         }
-        for g in &gens {
-            for b in &g.blobs {
+        for r in &roots {
+            for b in &r.blobs {
                 *refcounts.entry(*b).or_insert(0) += 1;
             }
         }
@@ -433,6 +467,8 @@ impl CasStore {
         let mut bytes_after = bytes_before;
         let mut removed_blobs = 0usize;
         let mut removed_generations = 0usize;
+        let mut removed_sessions = 0usize;
+        let mut removed_buildscripts = 0usize;
 
         for (digest, (path, sz)) in &blobs {
             if !refcounts.contains_key(digest) && remove_read_only_file(path).is_ok() {
@@ -443,18 +479,25 @@ impl CasStore {
 
         if bytes_after > cap_bytes {
             let target = cap_bytes / 10 * 8;
-            for g in &gens {
+            for r in &roots {
                 if bytes_after <= target {
                     break;
                 }
-                if g.pinned {
+                if r.pinned {
                     continue;
                 }
-                if fs::remove_file(&g.path).is_err() {
+                if fs::remove_file(&r.path).is_err() {
                     continue;
                 }
-                removed_generations += 1;
-                for b in &g.blobs {
+                match r.kind {
+                    GcRootKind::Generation => removed_generations += 1,
+                    GcRootKind::Session(sid) => {
+                        removed_sessions += 1;
+                        live_sessions.remove(&sid);
+                    }
+                    GcRootKind::BuildScript => removed_buildscripts += 1,
+                }
+                for b in &r.blobs {
                     if let Some(count) = refcounts.get_mut(b) {
                         *count = count.saturating_sub(1);
                         if *count == 0
@@ -469,10 +512,14 @@ impl CasStore {
             }
         }
 
+        self.prune_dead_session_fork_records(&live_sessions);
+
         Ok(GcReport {
             bytes_before,
             bytes_after,
             removed_generations,
+            removed_sessions,
+            removed_buildscripts,
             removed_blobs,
         })
     }
@@ -584,13 +631,16 @@ impl CasStore {
         out
     }
 
-    fn scan_session_blobs(&self) -> Vec<Digest> {
+    fn scan_session_entries(&self) -> Vec<(SystemTime, PathBuf, SessionId, Vec<Digest>)> {
         let mut out = Vec::new();
         let dir = self.root.join("sessions");
         let Ok(shards) = fs::read_dir(&dir) else {
             return out;
         };
         for shard in shards.filter_map(Result::ok) {
+            if shard.file_name().to_str() == Some("index") {
+                continue;
+            }
             let Ok(files) = fs::read_dir(shard.path()) else {
                 continue;
             };
@@ -599,19 +649,63 @@ impl CasStore {
                 if path.extension().and_then(|e| e.to_str()) != Some("sess") {
                     continue;
                 }
-                if let Ok(bytes) = fs::read(&path)
-                    && let Ok(sess) = decode_session(&bytes)
-                {
-                    out.push(sess.depgraph);
-                    out.push(sess.qcache);
-                    out.extend(sess.products);
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                let Ok(sess) = decode_session(&bytes) else {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                };
+                let mtime = file
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let mut set = BTreeSet::new();
+                set.insert(sess.depgraph);
+                set.insert(sess.qcache);
+                for p in &sess.products {
+                    set.insert(*p);
                 }
+                out.push((mtime, path, sess.id(), set.into_iter().collect()));
             }
         }
         out
     }
 
-    fn scan_buildscript_blobs(&self) -> Vec<Digest> {
+    fn prune_dead_session_fork_records(&self, live_sessions: &BTreeSet<SessionId>) {
+        let index_dir = self.root.join("sessions").join("index");
+        let Ok(shards) = fs::read_dir(&index_dir) else {
+            return;
+        };
+        for shard in shards.filter_map(Result::ok) {
+            let Ok(units) = fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for unit_dir in units.filter_map(Result::ok) {
+                let Ok(files) = fs::read_dir(unit_dir.path()) else {
+                    continue;
+                };
+                for file in files.filter_map(Result::ok) {
+                    let path = file.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let keep = Digest::from_hex(stem)
+                        .ok()
+                        .map(SessionId)
+                        .is_some_and(|sid| live_sessions.contains(&sid));
+                    if !keep {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_buildscript_entries(&self) -> Vec<(SystemTime, PathBuf, Vec<Digest>)> {
         let mut out = Vec::new();
         let dir = self.root.join("buildscripts");
         let Ok(shards) = fs::read_dir(&dir) else {
@@ -634,12 +728,18 @@ impl CasStore {
                         continue;
                     };
                     let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+                        let _ = fs::remove_file(&path);
                         continue;
                     };
+                    let mtime = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    let mut set = BTreeSet::new();
                     if let Some(res_hex) = doc["result"].as_str()
                         && let Ok(res_digest) = Digest::from_hex(res_hex)
                     {
-                        out.push(res_digest);
+                        set.insert(res_digest);
                         if let Ok(res_bytes) = fs::read(self.blob_path(&res_digest))
                             && let Ok(res_doc) = serde_json::from_slice::<Value>(&res_bytes)
                             && let Some(items) = res_doc["out"].as_array()
@@ -648,16 +748,31 @@ impl CasStore {
                                 if let Some(bhex) = item["blob"].as_str()
                                     && let Ok(bd) = Digest::from_hex(bhex)
                                 {
-                                    out.push(bd);
+                                    set.insert(bd);
                                 }
                             }
                         }
                     }
+                    out.push((mtime, path, set.into_iter().collect()));
                 }
             }
         }
         out
     }
+}
+
+fn generation_is_hard_pinned(generation: &Generation, hard_pinned: &BTreeSet<Digest>) -> bool {
+    if hard_pinned.is_empty() {
+        return false;
+    }
+    hard_pinned.contains(&generation.interface.rmeta)
+        || generation
+            .body
+            .members
+            .iter()
+            .any(|m| hard_pinned.contains(&m.digest))
+        || generation.body.debug.iter().any(|d| hard_pinned.contains(d))
+        || generation.debug_roots.iter().any(|d| hard_pinned.contains(d))
 }
 
 pub fn scan_file_streaming<T: Copy + Eq>(

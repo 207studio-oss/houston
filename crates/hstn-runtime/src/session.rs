@@ -30,6 +30,7 @@ pub fn snapshot_incremental_session(
     unit: UnitId,
     files: BTreeMap<RPath, Digest>,
 ) -> io::Result<Option<SessionId>> {
+    let _gc_lease = store.shared_gc_lease()?;
     let Some((crate_dir_name, session_stem, session_dir)) =
         find_newest_committed_session(inc_dir, crate_name)
     else {
@@ -91,6 +92,7 @@ pub fn hydrate_best_fork_session(
     unit: UnitId,
     bindings: &RootBindings,
 ) -> io::Result<Option<SessionId>> {
+    let _gc_lease = store.shared_gc_lease()?;
     let records = load_fork_records(store, unit);
     if records.is_empty() {
         return Ok(None);

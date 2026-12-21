@@ -164,7 +164,7 @@ cargo run --manifest-path tests/compat/Cargo.toml --release --bin hstn_bench -- 
 ## Documentation & Community
 
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — full benchmark methodology, hardware specs, and caveats
-- [CHANGELOG.md](CHANGELOG.md) — release history (`v0.3.0`)
+- [CHANGELOG.md](CHANGELOG.md) — release history (`v0.3.1`)
 - [CONTRIBUTING.md](CONTRIBUTING.md) — architecture boundaries, mutation-test rule, and PR checklist
 - [SECURITY.md](SECURITY.md) — private vulnerability reporting
 
