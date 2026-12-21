@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & Discussions
+    url: https://github.com/207studio-oss/houston/discussions
+    about: Ask usage questions, share benchmarks, or discuss swarm & CI workflows.
+  - name: Security Vulnerability Report
+    url: https://github.com/207studio-oss/houston/security/advisories/new
+    about: Privately report cache-poisoning, path-traversal, or isolation vulnerabilities.
+  - name: Documentation & Architecture
+    url: https://github.com/207studio-oss/houston/blob/main/docs/ARCHITECTURE.md
+    about: Read the system design, CLI reference, and Remote CAS guide before opening an RFC.

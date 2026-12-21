@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" role="img" aria-label="Houston (hstn) — The zero-fallback Rust compiler driver for agent swarms and cold CI">
+  <defs>
+    <linearGradient id="bg-light" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FAF6EF"/>
+      <stop offset="100%" stop-color="#F2EAE0"/>
+    </linearGradient>
+    <linearGradient id="accent-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#CC5A3C"/>
+      <stop offset="100%" stop-color="#E07A5F"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="1" y="1" width="1198" height="278" rx="18" fill="url(#bg-light)" stroke="#DDD4C7" stroke-width="1.5"/>
+
+  <!-- Subtle blueprint grid on right -->
+  <g opacity="0.22" stroke="#9C8E7E" stroke-width="0.75" fill="none">
+    <circle cx="1015" cy="140" r="108"/>
+    <circle cx="1015" cy="140" r="74" stroke-dasharray="4 5"/>
+    <ellipse cx="1015" cy="140" rx="134" ry="44" transform="rotate(-22 1015 140)"/>
+    <line x1="875" y1="140" x2="1155" y2="140"/>
+    <line x1="1015" y1="22" x2="1015" y2="258"/>
+  </g>
+
+  <!-- Minimal geometric launch tower monogram -->
+  <g transform="translate(968, 42)" fill="none" stroke="#1E1B18" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <line x1="47" y1="4" x2="47" y2="36" stroke="#CC5A3C" stroke-width="2.5"/>
+    <polygon points="31,36 63,36 69,176 25,176" fill="#FAF6EF" stroke="#1E1B18"/>
+    <line x1="31" y1="64" x2="64" y2="64"/>
+    <line x1="29" y1="96" x2="65" y2="96"/>
+    <line x1="28" y1="128" x2="66" y2="128"/>
+    <line x1="26" y1="158" x2="68" y2="158"/>
+    <line x1="31" y1="36" x2="64" y2="64" stroke-width="1.3" opacity="0.6"/>
+    <line x1="63" y1="36" x2="31" y2="64" stroke-width="1.3" opacity="0.6"/>
+    <line x1="31" y1="64" x2="65" y2="96" stroke-width="1.3" opacity="0.6"/>
+    <line x1="64" y1="64" x2="29" y2="96" stroke-width="1.3" opacity="0.6"/>
+    <line x1="29" y1="96" x2="66" y2="128" stroke-width="1.3" opacity="0.6"/>
+    <line x1="65" y1="96" x2="28" y2="128" stroke-width="1.3" opacity="0.6"/>
+    <line x1="28" y1="128" x2="68" y2="158" stroke-width="1.3" opacity="0.6"/>
+    <line x1="66" y1="128" x2="26" y2="158" stroke-width="1.3" opacity="0.6"/>
+    <path d="M12,196 L25,176 M82,196 L69,176 M4,196 L90,196" stroke-width="2.2"/>
+    <polyline points="29,76 11,76 11,86" stroke="#CC5A3C" stroke-width="2"/>
+    <polyline points="28,108 15,108 15,117" stroke="#CC5A3C" stroke-width="2"/>
+    <circle cx="88" cy="52" r="5" fill="#CC5A3C" stroke="none"/>
+    <circle cx="-18" cy="134" r="3.5" fill="#CC5A3C" stroke="none"/>
+  </g>
+
+  <!-- Left editorial typography -->
+  <rect x="64" y="48" width="52" height="3.5" rx="2" fill="url(#accent-grad)"/>
+  <text x="130" y="54" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" letter-spacing="2.2" fill="#766B5F">MISSION CONTROL FOR RUST BUILDS  ·  OPEN SOURCE</text>
+
+  <text x="64" y="138" font-family="Georgia, 'Times New Roman', serif" font-size="80" font-weight="700" letter-spacing="-1.5" fill="#181512">Houston</text>
+  <text x="436" y="138" font-family="Georgia, 'Times New Roman', serif" font-size="38" font-style="italic" font-weight="400" fill="#CC5A3C">hstn</text>
+
+  <rect x="524" y="108" width="76" height="28" rx="14" fill="#CC5A3C" fill-opacity="0.12" stroke="#CC5A3C" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="562" y="126.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#B5482B">v0.4.0</text>
+
+  <text x="64" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19.5" font-weight="400" fill="#463E37">Zero-fallback Rust compiler driver &amp; Warp Remote CAS for agent swarms.</text>
+
+  <line x1="64" y1="214" x2="800" y2="214" stroke="#DDD4C7" stroke-width="1"/>
+  <text x="64" y="242" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600" fill="#685E54">
+    <tspan fill="#CC5A3C">29.8×</tspan> worktrees  ·  <tspan fill="#CC5A3C">11.9×</tspan> cold CI  ·  <tspan fill="#181512">1.2 MB</tspan> shim  ·  macOS · Linux · Windows
+  </text>
+</svg>

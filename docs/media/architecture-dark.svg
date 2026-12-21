@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 360" width="1160" height="360" role="img" aria-label="Houston v0.4.0 system architecture diagram">
+  <defs>
+    <marker id="arr-d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#9A8F82"/>
+    </marker>
+    <marker id="arr-acc-d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#E07356"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="1158" height="358" rx="16" fill="#161412" stroke="#322D28" stroke-width="1.5"/>
+
+  <!-- Column labels -->
+  <text x="42" y="36" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.6" fill="#9E9386">01 · PARALLEL CALLERS</text>
+  <text x="278" y="36" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.6" fill="#9E9386">02 · 1.2 MB SHIM</text>
+  <text x="536" y="36" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.6" fill="#9E9386">03 · MISSION CONTROL</text>
+  <text x="868" y="36" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.6" fill="#9E9386">04 · DRIVER &amp; WARP CAS</text>
+
+  <!-- Col 1: Callers -->
+  <g transform="translate(36, 56)">
+    <rect x="0" y="0" width="184" height="62" rx="10" fill="#1F1C19" stroke="#3B352F" stroke-width="1.2"/>
+    <text x="16" y="26" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#F5EFE6">Agent Worktree 1</text>
+    <text x="16" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#A69B8E">hstn cargo build</text>
+
+    <rect x="0" y="84" width="184" height="62" rx="10" fill="#1F1C19" stroke="#3B352F" stroke-width="1.2"/>
+    <text x="16" y="110" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#F5EFE6">Agent Worktrees 2..N</text>
+    <text x="16" y="130" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#A69B8E">Concurrent check / test</text>
+
+    <rect x="0" y="168" width="184" height="62" rx="10" fill="#261B17" stroke="#E07356" stroke-opacity="0.65" stroke-width="1.2"/>
+    <text x="16" y="194" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#F29B82">Cold CI / New Laptop</text>
+    <text x="16" y="214" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#B5A99C">Empty cache + target</text>
+  </g>
+
+  <!-- Arrows Col 1 -> Col 2 -->
+  <path d="M220,87 C248,87 248,148 272,148" fill="none" stroke="#9A8F82" stroke-width="1.6" marker-end="url(#arr-d)"/>
+  <path d="M220,171 L272,171" fill="none" stroke="#9A8F82" stroke-width="1.6" marker-end="url(#arr-d)"/>
+  <path d="M220,255 C248,255 248,194 272,194" fill="none" stroke="#E07356" stroke-width="1.6" marker-end="url(#arr-acc-d)"/>
+
+  <!-- Col 2: Shim -->
+  <g transform="translate(274, 86)">
+    <rect x="0" y="0" width="206" height="170" rx="12" fill="#1F1C19" stroke="#E07356" stroke-width="1.8"/>
+    <text x="18" y="30" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#F5EFE6">hstn-rustc</text>
+    <text x="18" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#F0947A">1.2 MB pure-Rust shim</text>
+    <line x1="18" y1="64" x2="188" y2="64" stroke="#332E29" stroke-width="1"/>
+    <text x="18" y="88" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#CFC6B9">• 1–2 ms probe &amp; CAS hit</text>
+    <text x="18" y="110" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#CFC6B9">• Zero librustc_driver load</text>
+    <text x="18" y="132" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#CFC6B9">• build.rs trampoline</text>
+    <text x="18" y="154" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#CFC6B9">• Streaming .rmeta pipe</text>
+  </g>
+
+  <!-- Arrows Col 2 -> Col 3 -->
+  <path d="M480,140 L530,104" fill="none" stroke="#E07356" stroke-width="1.6" marker-end="url(#arr-acc-d)"/>
+  <path d="M480,171 L530,171" fill="none" stroke="#9A8F82" stroke-width="1.6" marker-end="url(#arr-d)"/>
+  <path d="M480,204 L530,242" fill="none" stroke="#9A8F82" stroke-width="1.6" marker-end="url(#arr-d)"/>
+
+  <!-- Col 3: Mission Control -->
+  <g transform="translate(532, 56)">
+    <rect x="0" y="0" width="276" height="68" rx="10" fill="#261B17" stroke="#E07356" stroke-opacity="0.65" stroke-width="1.2"/>
+    <text x="16" y="25" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#F5EFE6">Local CoW CAS Vault</text>
+    <text x="16" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#B5A99C">~/.cache/hstn · BLAKE3 · LRU GC</text>
+    <text x="16" y="59" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#F0947A">clonefile / FICLONE atomic replay</text>
+
+    <rect x="0" y="84" width="276" height="68" rx="10" fill="#1F1C19" stroke="#3B352F" stroke-width="1.2"/>
+    <text x="16" y="109" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#F5EFE6">Singleflight Coalescer</text>
+    <text x="16" y="128" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#B5A99C">1 producer · N−1 followers replay</text>
+    <text x="16" y="143" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#9E9386">Crates + C build.rs deduplicated</text>
+
+    <rect x="0" y="168" width="276" height="68" rx="10" fill="#1F1C19" stroke="#3B352F" stroke-width="1.2"/>
+    <text x="16" y="193" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#F5EFE6">Pressure-Aware Lease Gate</text>
+    <text x="16" y="212" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#B5A99C">Mach VM · Linux PSI/cgroup · Win32</text>
+    <text x="16" y="227" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#9E9386">Adaptive -Z threads + RSS guard</text>
+  </g>
+
+  <!-- Arrows Col 3 -> Col 4 -->
+  <path d="M808,90 L862,90" fill="none" stroke="#E07356" stroke-width="1.6" marker-start="url(#arr-acc-d)" marker-end="url(#arr-acc-d)"/>
+  <path d="M808,202 L862,222" fill="none" stroke="#9A8F82" stroke-width="1.6" marker-end="url(#arr-d)"/>
+
+  <!-- Col 4: Remote CAS & Driver -->
+  <g transform="translate(864, 56)">
+    <rect x="0" y="0" width="260" height="106" rx="12" fill="#261B17" stroke="#E07356" stroke-width="1.6"/>
+    <text x="16" y="26" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" font-weight="700" fill="#F29B82">hstn serve (Warp CAS)</text>
+    <text x="16" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#C4B8AA">HTTP/1.1 Keep-Alive · TCP_NODELAY</text>
+    <text x="16" y="65" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#DDD4C8">• 4-worker parallel BLAKE3 fetch</text>
+    <text x="16" y="84" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#DDD4C8">• Crates + portable build.rs cache</text>
+    <text x="16" y="99" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#F0947A">/v1/{blobs,probes,scripts,health}</text>
+
+    <rect x="0" y="128" width="260" height="108" rx="12" fill="#1F1C19" stroke="#C9C0B4" stroke-width="1.5"/>
+    <text x="16" y="154" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" font-weight="700" fill="#F5EFE6">hstn-rustc-driver</text>
+    <text x="16" y="173" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#B5A99C">Pinned rustc_private · Zero fallback</text>
+    <text x="16" y="193" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#CFC6B9">• Exact FileLoader Read/Absent trace</text>
+    <text x="16" y="212" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#CFC6B9">• Cross-worktree session forking</text>
+    <text x="16" y="229" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#9E9386">LLVM (default) or --backend=cranelift</text>
+  </g>
+
+  <line x1="36" y1="316" x2="1124" y2="316" stroke="#2B2622" stroke-width="1"/>
+  <text x="36" y="340" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#9E9386">Every compile ends in a validated CAS replay or one execution of the pinned driver — never silent fallback to stock rustc.</text>
+</svg>

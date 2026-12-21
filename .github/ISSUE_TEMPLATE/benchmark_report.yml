@@ -1,0 +1,49 @@
+name: Benchmark Report
+description: Share reproducible wall-clock, memory, or disk benchmark results on your hardware or workspace
+title: "[bench]: "
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for sharing reproducible benchmarks! Please include exact commands, OS/filesystem, and hardware details so results can be compared fairly.
+  - type: input
+    id: hstn-version
+    attributes:
+      label: Houston (`hstn`) version
+      placeholder: "v0.4.0"
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host OS, architecture, CPU, RAM, and filesystem
+      placeholder: "macOS 15 aarch64 · M4 10-core · 16 GiB RAM · APFS"
+    validations:
+      required: true
+  - type: input
+    id: toolchain
+    attributes:
+      label: Rust toolchain (`rustc -vV`)
+      placeholder: "rustc 1.102.0-nightly"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact reproduction command
+      render: shell
+      placeholder: |
+        STOCK_RUSTC_BIN="$(rustc +nightly --print sysroot)/bin/rustc" \
+        HSTN_BIN="$HOME/.local/bin/hstn" \
+        HSTN_RUSTC_BIN="$HOME/.local/bin/hstn-rustc" \
+        cargo run --manifest-path tests/compat/Cargo.toml --release --bin hstn_bench -- --mods 64 --debug0 --trials 3 --worktrees 5
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured results (Stock vs Houston)
+      description: Include wall-clock times, disk usage, peak RSS, and cache hit counts.
+    validations:
+      required: true

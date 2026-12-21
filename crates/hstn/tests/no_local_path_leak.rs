@@ -35,48 +35,83 @@ const GENERIC_ACCOUNTS: &[&str] = &[
     "codespace",
 ];
 
-fn private_words(root: &Path) -> Vec<String> {
-    let mut words: Vec<String> = ["Users", "home"].iter().map(|d| format!("/{d}/")).collect();
-    words.push(["C:", "Users", ""].join("\\"));
+fn public_origin_owner(root: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let tail = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("git@github.com:"))?;
+    let owner = tail.split('/').next()?.trim();
+    if owner.is_empty() {
+        None
+    } else {
+        Some(owner.to_string())
+    }
+}
+
+fn private_words(root: &Path) -> (Vec<String>, Vec<String>) {
+    let mut strict: Vec<String> = ["Users", "home"].iter().map(|d| format!("/{d}/")).collect();
+    strict.push(["C:", "Users", ""].join("\\"));
+    let mut usernames = Vec::new();
     for var in ["HOME", "USERPROFILE"] {
         if let Ok(home) = std::env::var(var)
             && !home.is_empty()
         {
-            if !words.iter().any(|w| w == &home) {
-                words.push(home.clone());
+            if !strict.iter().any(|w| w == &home) {
+                strict.push(home.clone());
             }
             if let Some(name) = Path::new(&home).file_name().and_then(|n| n.to_str())
                 && !GENERIC_ACCOUNTS
                     .iter()
                     .any(|g| g.eq_ignore_ascii_case(name))
-                && !words.iter().any(|w| w == name)
+                && !usernames.iter().any(|w| w == name)
             {
-                words.push(name.to_string());
+                usernames.push(name.to_string());
             }
         }
     }
     if let Ok(text) = std::fs::read_to_string(root.join(".leak-words")) {
-        words.extend(
+        strict.extend(
             text.lines()
                 .map(str::trim)
                 .filter(|w| !w.is_empty())
                 .map(String::from),
         );
     }
-    words
+    (strict, usernames)
 }
 
 #[test]
 fn no_tracked_file_holds_a_local_path_or_a_private_word() {
     let root = repo();
-    let words = private_words(&root);
+    let (strict_words, usernames) = private_words(&root);
+    let public_owner = public_origin_owner(&root);
     let mut found = Vec::new();
     for file in tracked(&root) {
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
-        for word in &words {
+        for word in &strict_words {
             if text.contains(word.as_str()) {
+                found.push(format!(
+                    "{}: {word}",
+                    file.strip_prefix(&root).unwrap().display()
+                ));
+            }
+        }
+        let scrubbed = match public_owner.as_deref() {
+            Some(owner) => text.replace(owner, ""),
+            None => text,
+        };
+        for word in &usernames {
+            if scrubbed.contains(word.as_str()) {
                 found.push(format!(
                     "{}: {word}",
                     file.strip_prefix(&root).unwrap().display()
