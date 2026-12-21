@@ -82,6 +82,19 @@ fn cargo_subcommand_passes_flags_without_fallback() {
     let _ = fs::remove_dir_all(&home);
 }
 
+fn run_output_retry_busy(cmd: &mut Command) -> std::process::Output {
+    for _ in 0..8 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(e) => panic!("command failed: {e}"),
+        }
+    }
+    cmd.output().unwrap()
+}
+
 #[test]
 fn cargo_subcommand_refuses_fallback_when_hstn_rustc_is_missing_or_not_executable() {
     let home = temp_home("cargo-no-driver");
@@ -91,13 +104,13 @@ fn cargo_subcommand_refuses_fallback_when_hstn_rustc_is_missing_or_not_executabl
     fs::copy(HSTN, &isolated_hstn).unwrap();
     let nonexistent_cargo = home.join("must-never-spawn-cargo");
 
-    let missing_sibling = Command::new(&isolated_hstn)
-        .args(["cargo", "--version"])
-        .env("HSTN_HOME", &home)
-        .env("HSTN_CARGO", &nonexistent_cargo)
-        .env_remove("HSTN_RUSTC")
-        .output()
-        .unwrap();
+    let missing_sibling = run_output_retry_busy(
+        Command::new(&isolated_hstn)
+            .args(["cargo", "--version"])
+            .env("HSTN_HOME", &home)
+            .env("HSTN_CARGO", &nonexistent_cargo)
+            .env_remove("HSTN_RUSTC"),
+    );
     assert!(!missing_sibling.status.success());
     assert!(
         String::from_utf8_lossy(&missing_sibling.stderr)
@@ -106,13 +119,13 @@ fn cargo_subcommand_refuses_fallback_when_hstn_rustc_is_missing_or_not_executabl
 
     let non_exec_driver = home.join("not-executable-driver");
     fs::write(&non_exec_driver, b"not executable").unwrap();
-    let bad_mode = Command::new(&isolated_hstn)
-        .args(["cargo", "--version"])
-        .env("HSTN_HOME", &home)
-        .env("HSTN_CARGO", &nonexistent_cargo)
-        .env("HSTN_RUSTC", &non_exec_driver)
-        .output()
-        .unwrap();
+    let bad_mode = run_output_retry_busy(
+        Command::new(&isolated_hstn)
+            .args(["cargo", "--version"])
+            .env("HSTN_HOME", &home)
+            .env("HSTN_CARGO", &nonexistent_cargo)
+            .env("HSTN_RUSTC", &non_exec_driver),
+    );
     assert!(!bad_mode.status.success());
     assert!(
         String::from_utf8_lossy(&bad_mode.stderr).contains("refusing to fall back to stock rustc")
