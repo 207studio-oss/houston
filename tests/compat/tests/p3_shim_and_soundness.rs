@@ -1,6 +1,7 @@
 use std::env::consts::EXE_SUFFIX;
 use std::fs;
 use std::path::Path;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
 use hstn_compat::{

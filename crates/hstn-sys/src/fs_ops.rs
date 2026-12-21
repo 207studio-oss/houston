@@ -98,6 +98,7 @@ pub fn set_owner_writable(path: &Path) -> io::Result<()> {
     {
         let mut perms = fs::metadata(path)?.permissions();
         if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             fs::set_permissions(path, perms)?;
         }
@@ -164,12 +165,7 @@ fn set_staged_permissions(path: &Path, executable: bool) -> io::Result<()> {
     #[cfg(not(unix))]
     {
         let _ = executable;
-        let mut perms = fs::metadata(path)?.permissions();
-        if perms.readonly() {
-            perms.set_readonly(false);
-            fs::set_permissions(path, perms)?;
-        }
-        Ok(())
+        set_owner_writable(path)
     }
 }
 

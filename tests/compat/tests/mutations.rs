@@ -168,6 +168,7 @@ fn corrupt_cas_blob_is_detected_by_verify_and_never_replayed() {
     }
     #[cfg(not(unix))]
     {
+        #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
     }
     fs::set_permissions(&blob, perms).unwrap();
