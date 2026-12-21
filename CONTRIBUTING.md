@@ -16,7 +16,7 @@ Houston must never change observable compiler behavior and must never silently f
 
 ## Universal OS & Crate Boundaries
 
-- All platform-specific code (`#[cfg(target_os = ...)]`, `#[cfg(unix)]`, `#[cfg(windows)]`) belongs exclusively inside `crates/hstn-sys`.
+- All platform-specific code (`#[cfg(target_os = ...)]`, `#[cfg(unix)]`, `#[cfg(windows)]`) in workspace runtime crates belongs exclusively inside `crates/hstn-sys` (the only narrow exceptions are Unix rpath linker emission in `compiler/hstn-rustc/build.rs` and black-box OS test helpers in the standalone `tests/compat` harness).
 - Stable crates (`crates/hstn-core`, `crates/hstn-sys`, `crates/hstn-runtime`, `crates/hstn`) and `tests/compat` must compile and pass on stable Rust without `rustc_private`.
 - `rustc_private` usage is isolated strictly inside `compiler/hstn-rustc`'s driver binary (`hstn-rustc-driver`). The `hstn-rustc` shim must remain pure Rust with zero `librustc_driver` linkage.
 

@@ -3,6 +3,7 @@ mod plan;
 
 use std::collections::BTreeMap;
 use std::env::consts::EXE_SUFFIX;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as IoRead, Write};
 use std::path::{Path, PathBuf};
@@ -19,13 +20,13 @@ use hstn_runtime::{
     snapshot_incremental_session,
 };
 use hstn_sys::{
-    install_new_inode_atomic, is_executable_file, os_bytes_to_path, unique_staging_path,
-    wait_with_maxrss, write_atomic,
+    ObjectFormat, host_profile, install_new_inode_atomic, is_executable_file, os_bytes_to_path,
+    unique_staging_path, wait_with_maxrss, write_atomic,
 };
 use serde_json::{Value, json};
 
 use plan::{
-    CompilePlan, ParsedJob, absolutize, classify, collect_root_bytes_map, path_to_rpath,
+    CompilePlan, ParsedJob, absolutize, classify, collect_root_byte_variants, path_to_rpath,
     prepare_compile_args, replace_roots_with_tokens, restore_root_tokens,
 };
 
@@ -103,12 +104,43 @@ fn log_event(line: &str) {
     }
 }
 
-fn run_driver_passthrough(effective_args: &[String]) -> ExitCode {
+fn prepend_search_dirs(current: Option<&OsStr>, dirs: &[PathBuf]) -> Option<OsString> {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        if !dir.as_os_str().is_empty() && !entries.contains(dir) {
+            entries.push(dir.clone());
+        }
+    }
+    if let Some(raw) = current {
+        for existing in std::env::split_paths(raw) {
+            if !existing.as_os_str().is_empty() && !entries.contains(&existing) {
+                entries.push(existing);
+            }
+        }
+    }
+    std::env::join_paths(entries).ok()
+}
+
+fn driver_command(driver: &Path, sysroot: &Path) -> Command {
+    let mut cmd = Command::new(driver);
+    if host_profile().object_format == ObjectFormat::Coff {
+        let extra = [sysroot.join("bin"), sysroot.join("lib")];
+        if let Some(joined) = prepend_search_dirs(std::env::var_os("PATH").as_deref(), &extra) {
+            cmd.env("PATH", joined);
+        }
+    }
+    cmd
+}
+
+fn run_driver_passthrough(effective_args: &[String], sysroot: &Path) -> ExitCode {
     let Ok(driver) = driver_executable() else {
         eprintln!("hstn-rustc: sibling hstn-rustc-driver binary not found");
         return ExitCode::FAILURE;
     };
-    match Command::new(driver).args(&effective_args[1..]).status() {
+    match driver_command(&driver, sysroot)
+        .args(&effective_args[1..])
+        .status()
+    {
         Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
         Err(err) => {
             eprintln!("hstn-rustc: failed to launch hstn-rustc-driver: {err}");
@@ -122,7 +154,7 @@ fn run_cached_probe(effective_args: &[String], bundle: Digest, sysroot: &Path) -
     let stdin_bytes = if reads_stdin {
         let mut buf = Vec::new();
         if io::stdin().read_to_end(&mut buf).is_err() {
-            return run_driver_passthrough(effective_args);
+            return run_driver_passthrough(effective_args, sysroot);
         }
         Some(buf)
     } else {
@@ -130,7 +162,7 @@ fn run_cached_probe(effective_args: &[String], bundle: Digest, sysroot: &Path) -
     };
 
     if stdin_bytes.as_ref().is_some_and(|b| b.len() > 64 * 1024) {
-        return run_driver_with_stdin(effective_args, stdin_bytes.as_deref());
+        return run_driver_with_stdin(effective_args, sysroot, stdin_bytes.as_deref());
     }
 
     let mut h = CanonicalHasher::new("hstn.probe_cache.v1");
@@ -171,7 +203,7 @@ fn run_cached_probe(effective_args: &[String], bundle: Digest, sysroot: &Path) -
         eprintln!("hstn-rustc: sibling hstn-rustc-driver binary not found");
         return ExitCode::FAILURE;
     };
-    let mut cmd = Command::new(driver);
+    let mut cmd = driver_command(&driver, sysroot);
     cmd.args(&effective_args[1..])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -205,12 +237,16 @@ fn run_cached_probe(effective_args: &[String], bundle: Digest, sysroot: &Path) -
     ExitCode::from(output.status.code().unwrap_or(1) as u8)
 }
 
-fn run_driver_with_stdin(effective_args: &[String], stdin_bytes: Option<&[u8]>) -> ExitCode {
+fn run_driver_with_stdin(
+    effective_args: &[String],
+    sysroot: &Path,
+    stdin_bytes: Option<&[u8]>,
+) -> ExitCode {
     let Ok(driver) = driver_executable() else {
         eprintln!("hstn-rustc: sibling hstn-rustc-driver binary not found");
         return ExitCode::FAILURE;
     };
-    let mut cmd = Command::new(driver);
+    let mut cmd = driver_command(&driver, sysroot);
     cmd.args(&effective_args[1..]);
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
@@ -456,7 +492,7 @@ fn ingest_traced_compile(
         return Ok(false);
     }
 
-    let root_bytes = collect_root_bytes_map(&job.bindings);
+    let root_bytes = collect_root_byte_variants(&job.bindings);
     let mut members: Vec<ArchiveMember> = Vec::new();
     let mut debug_roots: Vec<Digest> = Vec::new();
     let mut output_records: Vec<Value> = Vec::new();
@@ -474,9 +510,9 @@ fn ingest_traced_compile(
             store.put_bytes(norm.as_bytes())?
         } else {
             let raw = fs::read(abs)?;
-            for (&root, needle) in &root_bytes {
-                if contains_subslice(&raw, needle) && !root_tainted.contains(&root) {
-                    root_tainted.push(root);
+            for (root, needle) in &root_bytes {
+                if contains_subslice(&raw, needle) && !root_tainted.contains(root) {
+                    root_tainted.push(*root);
                 }
             }
             store.put_bytes(&raw)?
@@ -544,10 +580,11 @@ fn ingest_traced_compile(
 
 fn spawn_driver_traced(
     args: &[String],
+    sysroot: &Path,
     trace_file: &Path,
 ) -> io::Result<(ExitCode, Vec<u8>, Vec<u8>, u64)> {
     let driver = driver_executable()?;
-    let mut child = Command::new(driver)
+    let mut child = driver_command(&driver, sysroot)
         .args(&args[1..])
         .env(INTERNAL_TRACE_ENV, trace_file)
         .stdout(Stdio::piped())
@@ -586,11 +623,11 @@ fn build_script_exe_path(job: &ParsedJob) -> PathBuf {
         .join(format!("{}{}{EXE_SUFFIX}", job.crate_name, job.extra_filename))
 }
 
-fn run_shareable(job: &ParsedJob, effective_args: &[String]) -> ExitCode {
+fn run_shareable(job: &ParsedJob, effective_args: &[String], sysroot: &Path) -> ExitCode {
     let home = hstn_home();
     let Ok(store) = CasStore::open(home.clone()) else {
         log_event(&format!("private {} store-error", job.crate_name));
-        return run_driver_passthrough(effective_args);
+        return run_driver_passthrough(effective_args, sysroot);
     };
     let oracle = FsOracle::new(job.bindings.clone(), &store);
 
@@ -604,7 +641,7 @@ fn run_shareable(job: &ParsedJob, effective_args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             log_event(&format!("private {} replay-error", job.crate_name));
-            run_driver_passthrough(effective_args)
+            run_driver_passthrough(effective_args, sysroot)
         }
         Ok(SingleflightOutcome::Produce(_producer_guard)) => {
             let forked_base = job.incremental_dir.as_deref().and_then(|inc| {
@@ -662,7 +699,7 @@ fn run_shareable(job: &ParsedJob, effective_args: &[String]) -> ExitCode {
                 &ws_virt,
                 &job.bindings,
             );
-            let result = spawn_driver_traced(&compile_args, &trace_file);
+            let result = spawn_driver_traced(&compile_args, sysroot, &trace_file);
             match result {
                 Ok((code, stdout, stderr, max_rss)) => {
                     let _ = io::stdout().write_all(&stdout);
@@ -720,7 +757,7 @@ fn run_shareable(job: &ParsedJob, effective_args: &[String]) -> ExitCode {
         }
         Err(_) => {
             log_event(&format!("private {} singleflight-error", job.crate_name));
-            run_driver_passthrough(effective_args)
+            run_driver_passthrough(effective_args, sysroot)
         }
     }
 }
@@ -753,8 +790,25 @@ fn main() -> ExitCode {
         }
         CompilePlan::Private { crate_name, reason } => {
             log_event(&format!("private {crate_name} {reason}"));
-            run_driver_passthrough(&effective_args)
+            run_driver_passthrough(&effective_args, &sysroot)
         }
-        CompilePlan::Shareable(job) => run_shareable(&job, &effective_args),
+        CompilePlan::Shareable(job) => run_shareable(&job, &effective_args, &sysroot),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepend_search_dirs_deduplicates_and_preserves_order() {
+        let a = PathBuf::from("sysroot-bin");
+        let b = PathBuf::from("sysroot-lib");
+        let c = PathBuf::from("existing-dir");
+        let existing = std::env::join_paths([b.clone(), c.clone()]).unwrap();
+        let joined = prepend_search_dirs(Some(existing.as_os_str()), &[a.clone(), b.clone()])
+            .unwrap();
+        let got: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(got, vec![a, b, c]);
     }
 }

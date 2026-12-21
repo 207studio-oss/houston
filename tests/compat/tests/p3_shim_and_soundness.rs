@@ -57,8 +57,8 @@ fn hstn_rustc_shim_has_no_librustc_driver_linkage_and_locates_sibling_driver() {
     }
     let raw = fs::read(shim).unwrap();
     assert!(
-        !contains_subslice(&raw, b"librustc_driver"),
-        "pure-Rust hstn-rustc shim binary must not reference librustc_driver"
+        !contains_subslice(&raw, b"rustc_driver"),
+        "pure-Rust hstn-rustc shim binary must not reference rustc_driver"
     );
 
     let proj = h.write_project(

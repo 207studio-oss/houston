@@ -397,26 +397,68 @@ pub fn path_to_rpath(abs: &Path, bindings: &RootBindings) -> Option<RPath> {
     None
 }
 
+fn strip_verbatim(s: &str) -> Option<String> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        Some(format!(r"\\{rest}"))
+    } else {
+        s.strip_prefix(r"\\?\").map(String::from)
+    }
+}
+
+fn root_string_variants(path: &Path) -> Vec<String> {
+    let mut base = Vec::new();
+    if let Some(s) = path.to_str().map(|s| s.trim_end_matches(['/', '\\']))
+        && s.len() > 1
+    {
+        base.push(s.to_string());
+        if let Some(stripped) = strip_verbatim(s) {
+            base.push(stripped);
+        }
+    }
+    if let Ok(canon) = fs::canonicalize(path)
+        && let Some(cs) = canon.to_str().map(|s| s.trim_end_matches(['/', '\\']))
+        && cs.len() > 1
+    {
+        base.push(cs.to_string());
+        if let Some(stripped) = strip_verbatim(cs) {
+            base.push(stripped);
+        }
+    }
+    let mut out = Vec::new();
+    for v in base {
+        if v.contains('\\') {
+            let fwd = v.replace('\\', "/");
+            if fwd.len() > 1 && !out.contains(&fwd) {
+                out.push(fwd);
+            }
+        }
+        if v.len() > 1 && !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
 pub fn replace_roots_with_tokens(
     text: &str,
     bindings: &RootBindings,
     extra_filename: &str,
 ) -> String {
-    let mut pairs: Vec<(String, &'static str)> = [
+    let mut pairs: Vec<(String, &'static str)> = Vec::new();
+    for (r, tok) in [
         (Root::Target, "$HSTN_ROOT_TARGET"),
         (Root::Ws, "$HSTN_ROOT_WS"),
         (Root::CargoHome, "$HSTN_ROOT_CARGO"),
         (Root::Sysroot, "$HSTN_ROOT_SYSROOT"),
-    ]
-    .into_iter()
-    .filter_map(|(r, tok)| {
-        bindings
-            .get(r)
-            .and_then(|p| p.to_str())
-            .map(|s| (s.trim_end_matches('/').to_string(), tok))
-    })
-    .filter(|(s, _)| s.len() > 1)
-    .collect();
+    ] {
+        if let Some(p) = bindings.get(r) {
+            for v in root_string_variants(p) {
+                if !pairs.iter().any(|(existing, _)| existing == &v) {
+                    pairs.push((v, tok));
+                }
+            }
+        }
+    }
     pairs.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
     let mut out = text.to_string();
     for (root, tok) in pairs {
@@ -441,7 +483,7 @@ pub fn restore_root_tokens(
         (Root::Sysroot, "$HSTN_ROOT_SYSROOT"),
     ] {
         if let Some(s) = bindings.get(r).and_then(|p| p.to_str()) {
-            out = out.replace(tok, s.trim_end_matches('/'));
+            out = out.replace(tok, s.trim_end_matches(['/', '\\']));
         }
     }
     out.replace("$HSTN_EXTRA", extra_filename)
@@ -649,15 +691,59 @@ fn normalize_l_value(val: &str, cwd: &Path, bindings: &RootBindings) -> ArgToken
     ArgToken::literal(val)
 }
 
-pub fn collect_root_bytes_map(bindings: &RootBindings) -> BTreeMap<Root, Vec<u8>> {
-    let mut map = BTreeMap::new();
+pub fn collect_root_byte_variants(bindings: &RootBindings) -> Vec<(Root, Vec<u8>)> {
+    let mut out: Vec<(Root, Vec<u8>)> = Vec::new();
+    let mut push = |root: Root, bytes: Vec<u8>| {
+        if bytes.len() > 1 && !out.iter().any(|(r, b)| *r == root && *b == bytes) {
+            out.push((root, bytes));
+        }
+    };
     for r in [Root::Ws, Root::Target] {
         if let Some(p) = bindings.get(r) {
-            let b = path_to_os_bytes(p);
-            if b.len() > 1 {
-                map.insert(r, b);
+            push(r, path_to_os_bytes(p));
+            for v in root_string_variants(p) {
+                if v.contains('\\') {
+                    push(r, v.replace('\\', r"\\").into_bytes());
+                }
+                push(r, v.into_bytes());
             }
         }
     }
-    map
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_root_tokens_and_byte_variants_handle_backslashes_verbatim_and_mixed_slashes() {
+        let bindings = RootBindings::new()
+            .with_root(Root::Ws, Path::new(r"\\?\D:\work\WS~1\"))
+            .with_root(Root::Target, Path::new(r"D:\work\WS~1\target-a\"));
+
+        let text = r"D:\work\WS~1\target-a\debug\demo.d: D:/work/WS~1/src/lib.rs D:\work\WS~1\src\a.rs";
+        let norm = replace_roots_with_tokens(text, &bindings, "-abc");
+        assert_eq!(
+            norm,
+            r"$HSTN_ROOT_TARGET\debug\demo.d: $HSTN_ROOT_WS/src/lib.rs $HSTN_ROOT_WS\src\a.rs"
+        );
+
+        let restored = restore_root_tokens(&norm, &bindings, "-abc");
+        assert!(restored.starts_with(r"D:\work\WS~1\target-a\debug\demo.d:"));
+        assert!(restored.contains(r"\\?\D:\work\WS~1/src/lib.rs"));
+
+        let variants = collect_root_byte_variants(&bindings);
+        let has = |root: Root, needle: &[u8]| {
+            variants
+                .iter()
+                .any(|(r, b)| *r == root && b.as_slice() == needle)
+        };
+        assert!(has(Root::Ws, br"D:\work\WS~1"));
+        assert!(has(Root::Ws, br"D:\\work\\WS~1"));
+        assert!(has(Root::Ws, br"D:/work/WS~1"));
+        assert!(has(Root::Target, br"D:\work\WS~1\target-a"));
+        assert!(has(Root::Target, br"D:\\work\\WS~1\\target-a"));
+        assert!(has(Root::Target, br"D:/work/WS~1/target-a"));
+    }
 }

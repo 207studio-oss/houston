@@ -235,15 +235,39 @@ fn cmd_doctor(home: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn discover_hstn_rustc() -> Option<OsString> {
+fn resolve_hstn_rustc() -> io::Result<PathBuf> {
     if let Some(driver) = std::env::var_os("HSTN_RUSTC").filter(|v| !v.is_empty()) {
-        return Some(driver);
+        let path = PathBuf::from(driver);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "HSTN_RUSTC does not point to an executable file: {} (refusing to fall back to stock rustc)",
+                path.display()
+            ),
+        ));
     }
-    let exe = std::env::current_exe().ok()?;
-    let sibling = exe
-        .parent()?
+    let sibling = std::env::current_exe()?
+        .parent()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "hstn executable has no parent directory",
+            )
+        })?
         .join(format!("hstn-rustc{}", std::env::consts::EXE_SUFFIX));
-    sibling.is_file().then(|| sibling.into_os_string())
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "hstn-rustc not found at {} and HSTN_RUSTC is unset (refusing to fall back to stock rustc)",
+            sibling.display()
+        ),
+    ))
 }
 
 fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
@@ -286,12 +310,15 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
         cargo_args.insert(insert_at + 1, OsString::from("checksum-freshness"));
     }
 
+    let driver = resolve_hstn_rustc()?;
     let cargo_bin = std::env::var_os("HSTN_CARGO")
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| OsString::from("cargo"));
     let started = Instant::now();
     let mut cmd = Command::new(&cargo_bin);
-    cmd.args(&cargo_args).env("HSTN_HOME", home);
+    cmd.args(&cargo_args)
+        .env("HSTN_HOME", home)
+        .env("RUSTC", &driver);
     if no_reuse {
         cmd.env("HSTN_NO_REUSE", "1");
     }
@@ -301,9 +328,6 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
     if checksum_freshness {
         cmd.env("CARGO_UNSTABLE_CHECKSUM_FRESHNESS", "true")
             .env("CARGO_BUILD_FINGERPRINT", "content");
-    }
-    if let Some(driver) = discover_hstn_rustc() {
-        cmd.env("RUSTC", driver);
     }
     let child = cmd.spawn()?;
     let res = wait_with_maxrss(child)?;
