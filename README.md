@@ -33,16 +33,17 @@ Measured on Apple Silicon (`macos-aarch64`, 16 GiB RAM, APFS, `dev` profile with
 | Workload | Stock Cargo | Houston (`hstn`) | Speedup | Hit Rate |
 | :--- | ---: | ---: | ---: | :--- |
 | **218k-LOC monolith `cargo build --lib`** (546 crates, 42 `build.rs`, 2nd worktree) | 143.79 s | **4.83 s** | **29.8×** | 544/546 crates, 42/42 `build.rs` |
-| **218k-LOC monolith `cargo check`** (548 crates, 42 `build.rs`, 2nd worktree) | 64.32 s | **4.76 s** | **13.5×** | 547/548 crates, 42/42 `build.rs` |
+| **218k-LOC monolith `cargo check`** (552 crates, 42 `build.rs`, 2nd target warm / 100% cold) | 64.10 s | **2.82 s** warm / **63.07 s** cold | **22.7×** / **1.02×** | 551/552 crates, 42/42 `build.rs` |
+| **218k-LOC monolith cold machine via `hstn serve`** (590 units, empty local cache + `target`) | 106.20 s | **8.93 s** | **11.9×** | 542 crates, 41/42 `build.rs` (0 corrupt offline) |
 | **64-module Rust workspace** (`hstn_bench --mods 64 --debug0`, 2nd worktree) | 433 ms | **44 ms** | **9.8×** | 3/3 crates |
 | **42-crate Rust+C workspace** (`zstd-sys` + `blake3`, 2nd worktree) | 5.68 s | **0.96 s** | **5.9×** | 40/42 crates, 13/13 `build.rs` |
 | **5× simultaneous cold worktrees** (`hstn_bench --mods 64 --debug0`, empty cache) | 714 ms · 42.4 MiB | **522 ms · 23.5 MiB** | **1.37× · -45% disk** | 12/15 singleflight hits |
 
 ## Launch Reveal Film
 
-[![Houston v0.1.0 Reveal Film](docs/media/houston-hero.jpg)](docs/media/houston-reveal-v0.1.0.mp4)
+[![Houston v0.4.0 Reveal Film](docs/media/houston-hero.jpg)](docs/media/houston-reveal-v0.4.0.mp4)
 
-> Watch [`docs/media/houston-reveal-v0.1.0.mp4`](docs/media/houston-reveal-v0.1.0.mp4) (1080p60 · 52 s · English narrated).
+> Watch [`docs/media/houston-reveal-v0.4.0.mp4`](docs/media/houston-reveal-v0.4.0.mp4) (1080p60 · 52 s · English narrated).
 
 ## How It Works
 
