@@ -30,6 +30,7 @@ fn status_du_doctor_gc_and_verify_work_end_to_end() {
     let status_out = String::from_utf8_lossy(&status.stdout);
     assert!(status_out.contains("houston (hstn)"));
     assert!(status_out.contains("store:"));
+    assert!(status_out.contains("disk:"));
 
     let store = CasStore::open(home.clone()).unwrap();
     let blob = store.put_bytes(&vec![0x42; 4096]).unwrap();
@@ -44,7 +45,20 @@ fn status_du_doctor_gc_and_verify_work_end_to_end() {
 
     let doctor = run_hstn(&home, &["doctor"]);
     assert!(doctor.status.success());
-    assert!(String::from_utf8_lossy(&doctor.stdout).contains("hstn doctor"));
+    let doctor_out = String::from_utf8_lossy(&doctor.stdout);
+    assert!(doctor_out.contains("hstn doctor"));
+    assert!(doctor_out.contains("disk:"));
+
+    let doctor_low_disk = Command::new(HSTN)
+        .args(["doctor"])
+        .env("HSTN_HOME", &home)
+        .env("HSTN_MIN_FREE_DISK", "1000000G")
+        .output()
+        .unwrap();
+    assert!(doctor_low_disk.status.success());
+    assert!(
+        String::from_utf8_lossy(&doctor_low_disk.stdout).contains("below HSTN_MIN_FREE_DISK")
+    );
 
     let blob_path = store.blob_path(&blob);
     hstn_sys::set_owner_writable(&blob_path).unwrap();

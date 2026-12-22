@@ -7,13 +7,13 @@ use std::time::Instant;
 
 use hstn_runtime::{
     CasServerConfig, CasStore, RemoteCas, RemoteConfig, RemoteEndpoint, RssStore,
-    live_host_budget, serve_cas_blocking,
+    configured_cap_bytes, configured_min_free_disk_bytes, live_host_budget, parse_byte_size,
+    serve_cas_blocking,
 };
 use hstn_sys::{
-    host_profile, is_executable_file, memory_snapshot, unique_staging_path, wait_with_maxrss,
+    available_disk_bytes, host_profile, is_executable_file, memory_snapshot, unique_staging_path,
+    wait_with_maxrss,
 };
-
-const DEFAULT_CAP_BYTES: u64 = 8 << 30;
 
 fn hstn_home() -> PathBuf {
     if let Some(v) = std::env::var_os("HSTN_HOME")
@@ -59,32 +59,6 @@ fn human_bytes(bytes: u64) -> String {
     format!("{bytes} B")
 }
 
-fn parse_size(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    let split = s
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(s.len());
-    let num: f64 = s[..split].parse().ok()?;
-    if !num.is_finite() || num < 0.0 {
-        return None;
-    }
-    let mult: u64 = match s[split..].trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1 << 10,
-        "m" | "mb" | "mib" => 1 << 20,
-        "g" | "gb" | "gib" => 1 << 30,
-        _ => return None,
-    };
-    Some((num * mult as f64) as u64)
-}
-
-fn configured_cap() -> u64 {
-    std::env::var("HSTN_CAP")
-        .ok()
-        .and_then(|v| parse_size(&v))
-        .unwrap_or(DEFAULT_CAP_BYTES)
-}
-
 fn cmd_status(home: &Path, args: &[OsString]) -> io::Result<()> {
     let exact = args.iter().any(|a| a == "--exact");
     let store = CasStore::open(home.to_path_buf())?;
@@ -117,8 +91,15 @@ fn cmd_status(home: &Path, args: &[OsString]) -> io::Result<()> {
         usage.generation_count,
         usage.session_count,
         usage.view_count,
-        human_bytes(configured_cap())
+        human_bytes(configured_cap_bytes())
     );
+    if let Ok(free_disk) = available_disk_bytes(home) {
+        println!(
+            "disk: {} free · min_free {}",
+            human_bytes(free_disk),
+            human_bytes(configured_min_free_disk_bytes())
+        );
+    }
     println!("rss peaks tracked: {}", rss.entry_count());
     match RemoteConfig::from_env() {
         None => println!("remote: disabled"),
@@ -151,13 +132,13 @@ fn cmd_du(home: &Path, args: &[OsString]) -> io::Result<()> {
         usage.generation_count,
         usage.session_count,
         usage.view_count,
-        human_bytes(configured_cap())
+        human_bytes(configured_cap_bytes())
     );
     Ok(())
 }
 
 fn cmd_gc(home: &Path, args: &[OsString]) -> io::Result<()> {
-    let mut cap = configured_cap();
+    let mut cap = configured_cap_bytes();
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--cap" {
@@ -167,7 +148,7 @@ fn cmd_gc(home: &Path, args: &[OsString]) -> io::Result<()> {
                     "--cap requires a byte size (e.g. 8G)",
                 ));
             };
-            cap = parse_size(val).ok_or_else(|| {
+            cap = parse_byte_size(val).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, format!("invalid --cap: {val}"))
             })?;
             i += 2;
@@ -239,13 +220,28 @@ fn cmd_doctor(home: &Path) -> io::Result<()> {
         usage.generation_count,
         rss.entry_count()
     );
-    let cap = configured_cap();
+    let cap = configured_cap_bytes();
     if usage.blob_bytes > cap {
         println!(
             "  warning: store ({}) exceeds cap ({}); run `hstn gc` to reclaim space",
             human_bytes(usage.blob_bytes),
             human_bytes(cap)
         );
+    }
+    let min_free_disk = configured_min_free_disk_bytes();
+    if let Ok(free_disk) = available_disk_bytes(home) {
+        println!(
+            "  disk: {} free (min_free={})",
+            human_bytes(free_disk),
+            human_bytes(min_free_disk)
+        );
+        if min_free_disk > 0 && free_disk < min_free_disk {
+            println!(
+                "  warning: free disk space ({}) is below HSTN_MIN_FREE_DISK ({}); CAS writes will be skipped until space is freed",
+                human_bytes(free_disk),
+                human_bytes(min_free_disk)
+            );
+        }
     }
     match RemoteConfig::from_env() {
         None => println!("  remote: disabled"),
@@ -722,7 +718,7 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
     if std::env::var_os("HSTN_AUTO_GC").is_none_or(|v| v != "0")
         && let Ok(store) = CasStore::open(home.to_path_buf())
     {
-        let cap = configured_cap();
+        let cap = configured_cap_bytes();
         let threshold = cap.saturating_add(cap / 4);
         if store
             .estimated_blob_bytes()
@@ -828,11 +824,14 @@ mod tests {
 
     #[test]
     fn parse_size_handles_common_suffixes() {
-        assert_eq!(parse_size("0"), Some(0));
-        assert_eq!(parse_size("512K"), Some(512 << 10));
-        assert_eq!(parse_size("2.5G"), Some(((2.5) * (1u64 << 30) as f64) as u64));
-        assert_eq!(parse_size("10MiB"), Some(10 << 20));
-        assert_eq!(parse_size("bad"), None);
+        assert_eq!(parse_byte_size("0"), Some(0));
+        assert_eq!(parse_byte_size("512K"), Some(512 << 10));
+        assert_eq!(
+            parse_byte_size("2.5G"),
+            Some(((2.5) * (1u64 << 30) as f64) as u64)
+        );
+        assert_eq!(parse_byte_size("10MiB"), Some(10 << 20));
+        assert_eq!(parse_byte_size("bad"), None);
     }
 
     #[test]
