@@ -325,7 +325,7 @@ fn fast_linker_links_and_reuses_cleanly() {
     let files = &[
         (
             "Cargo.toml",
-            "[package]\nname = \"fl_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "[package]\nname = \"fl_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[profile.dev]\ndebug = 0\n",
         ),
         ("src/main.rs", "fn main() { println!(\"fast-linker-ok\"); }\n"),
     ];
