@@ -5,9 +5,10 @@ pub mod platform;
 pub mod process;
 
 pub use fs_ops::{
-    FileStamp, PlacementKind, clone_or_copy_new_inode, file_stamp, install_new_inode_atomic,
-    is_executable_file, os_bytes_to_path, path_to_os_bytes, remove_read_only_file,
-    set_owner_writable, set_read_only, unique_staging_path, write_atomic,
+    FileStamp, PlacementKind, available_disk_bytes, clone_or_copy_new_inode, file_stamp,
+    install_new_inode_atomic, is_executable_file, os_bytes_to_path, path_to_os_bytes,
+    remove_read_only_file, set_owner_writable, set_read_only, try_clone_new_inode,
+    unique_staging_path, write_atomic,
 };
 pub use lock::FileLock;
 pub use memory::{
@@ -160,6 +161,17 @@ mod tests {
         let s3 = file_stamp(&path).unwrap();
         assert_ne!(s2, s3);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn available_disk_bytes_reports_positive_for_existing_and_missing_nested_paths() {
+        let dir = temp_dir("disk-free");
+        let existing = available_disk_bytes(&dir).unwrap();
+        assert!(existing > 0);
+        let nested = dir.join("missing/a/b/c");
+        let via_ancestor = available_disk_bytes(&nested).unwrap();
+        assert!(via_ancestor > 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

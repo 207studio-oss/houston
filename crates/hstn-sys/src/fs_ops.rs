@@ -87,23 +87,83 @@ pub fn write_atomic(dst: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
-pub fn clone_or_copy_new_inode(src: &Path, staged_dst: &Path) -> io::Result<PlacementKind> {
+pub fn try_clone_new_inode(src: &Path, staged_dst: &Path) -> io::Result<Option<PlacementKind>> {
     #[cfg(target_os = "macos")]
     {
         if macos_clonefile(src, staged_dst).is_ok() {
-            return Ok(PlacementKind::Clonefile);
+            return Ok(Some(PlacementKind::Clonefile));
         }
         let _ = fs::remove_file(staged_dst);
     }
     #[cfg(target_os = "linux")]
     {
         if linux_ficlone(src, staged_dst).is_ok() {
-            return Ok(PlacementKind::Ficlone);
+            return Ok(Some(PlacementKind::Ficlone));
         }
         let _ = fs::remove_file(staged_dst);
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (src, staged_dst);
+    Ok(None)
+}
+
+pub fn clone_or_copy_new_inode(src: &Path, staged_dst: &Path) -> io::Result<PlacementKind> {
+    if let Some(kind) = try_clone_new_inode(src, staged_dst)? {
+        return Ok(kind);
+    }
     fs::copy(src, staged_dst)?;
     Ok(PlacementKind::Copy)
+}
+
+pub fn available_disk_bytes(path: &Path) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = existing_dir_ancestor(path);
+        let cpath = CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(cpath.as_ptr(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let bavail = st.f_bavail as u64;
+        #[allow(clippy::unnecessary_cast)]
+        let frsize = if st.f_frsize != 0 {
+            st.f_frsize as u64
+        } else {
+            st.f_bsize as u64
+        };
+        Ok(bavail.saturating_mul(frsize))
+    }
+    #[cfg(windows)]
+    {
+        windows_available_disk_bytes(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "available_disk_bytes unsupported on this platform",
+        ))
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn existing_dir_ancestor(path: &Path) -> PathBuf {
+    let mut cur = path;
+    loop {
+        if cur.is_dir() {
+            return cur.to_path_buf();
+        }
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+            _ => return PathBuf::from("."),
+        }
+    }
 }
 
 pub fn install_new_inode_atomic(
@@ -476,6 +536,42 @@ fn windows_file_stamp(path: &Path) -> io::Result<FileStamp> {
         ctime_ns,
         coarse_time,
     })
+}
+
+#[cfg(windows)]
+fn windows_available_disk_bytes(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available_to_caller: *mut u64,
+            total_number_of_bytes: *mut u64,
+            total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let dir = existing_dir_ancestor(path);
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    if wide[..wide.len() - 1].contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
+    }
+    let mut free_avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_avail,
+            &mut total,
+            &mut total_free,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(free_avail)
 }
 
 #[cfg(windows)]
