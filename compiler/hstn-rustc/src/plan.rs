@@ -489,14 +489,22 @@ pub fn classify(
         DebugSharing::PinTarget
     };
 
+    let path_env = std::env::var_os("PATH");
     let want_fast_linker = std::env::var_os("HSTN_FAST_LINKER").is_some_and(|v| v == "1");
+    let host_supports_lld = match (profile.object_format, profile.arch) {
+        (ObjectFormat::Elf, "x86_64") => true,
+        (ObjectFormat::Elf, _) => {
+            resolve_executable("ld.lld", &cwd, path_env.as_deref(), profile.object_format).is_some()
+        }
+        (ObjectFormat::Coff, _) => true,
+        _ => false,
+    };
     let use_fast_linker = is_linked
         && want_fast_linker
         && !has_explicit_target
         && !has_explicit_linker_override
-        && matches!(profile.object_format, ObjectFormat::Elf | ObjectFormat::Coff);
+        && host_supports_lld;
 
-    let path_env = std::env::var_os("PATH");
     let link_ctx = LinkInputContext {
         cwd: &cwd,
         target_triple: &target_triple,
