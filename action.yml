@@ -5,7 +5,7 @@ inputs:
   version:
     description: Release tag of 207studio-oss/houston to install (or 'latest')
     required: false
-    default: v0.4.4
+    default: v0.4.5
   cache-key:
     description: Optional cache key suffix to isolate or group jobs
     required: false
@@ -277,6 +277,7 @@ runs:
           ~/.cache/hstn/buildscripts
           ~/.cache/hstn/rss
           ~/.cache/hstn/stats.json
+          ~/.cache/hstn/stats.delta
           ~/.cargo/registry/cache
           ~/.cargo/git/db
         key: hstn-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ steps.install.outputs.toolchain }}-${{ inputs.cache-key }}-${{ hashFiles('**/Cargo.lock') }}
@@ -295,6 +296,7 @@ runs:
           ~/.cache/hstn/buildscripts
           ~/.cache/hstn/rss
           ~/.cache/hstn/stats.json
+          ~/.cache/hstn/stats.delta
           ~/.cargo/registry/cache
           ~/.cargo/git/db
         key: hstn-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ steps.install.outputs.toolchain }}-${{ inputs.cache-key }}-${{ hashFiles('**/Cargo.lock') }}
