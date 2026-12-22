@@ -2,6 +2,18 @@
 
 All notable changes to Houston (`hstn`) are documented in this file.
 
+## [0.4.1] - 2026-12-22
+
+### Added
+- **Composite GitHub Action (`207studio-oss/houston@v0.4.1`)**: Downloads SHA256-verified prebuilt 6-host binaries (including `x86_64-apple-darwin`), installs the exact pinned nightly sysroot (`nightly-2026-12-22`) side-by-side without clobbering `stable` (`clippy`/`fmt`), caches `HSTN_HOME` + Cargo registry via `actions/cache@v4`, and supports optional extra targets, Cranelift, and Warp Remote CAS.
+- **Rolling incremental session cap & O(1) usage hint**: Caps per-unit fork records via `HSTN_MAX_UNIT_SESSIONS`, maintains atomic store-size hints for sub-second `hstn status` / `hstn doctor`, and runs non-blocking auto-GC after `hstn cargo` when usage exceeds `1.25 * HSTN_CAP`.
+- **Default hit/fork/miss telemetry**: `hstn cargo` prints `hit=N fork=N miss=N` in its single-line summary without needing a manual `HSTN_RUN_LOG`.
+
+### Fixed
+- **Toolchain alignment (`RUSTDOC` + sysroot `cargo`)**: Automatically resolves `cargo` and `rustdoc` from `hstn-rustc`'s pinned sysroot (eliminating `E0514` doc-test mismatches and `-Z` channel errors) and bypasses `#!` shell-script wrappers in `PATH`.
+- **Incremental session lock isolation**: Scopes session snapshot, fork hydration, and pruning strictly to the unit's `crate_dir` and skips directories holding active `.lock` files.
+- **Windows Clippy cleanliness**: Scoped Unix-only wrapper-script test variable inside `#[cfg(unix)]`.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

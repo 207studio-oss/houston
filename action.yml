@@ -1,0 +1,254 @@
+name: Setup Houston (hstn)
+description: Install prebuilt Houston (hstn) compiler driver, align its pinned nightly sysroot side-by-side, and cache the local CAS store across GitHub Actions runs.
+
+inputs:
+  version:
+    description: Release tag of 207studio-oss/houston to install (or 'latest')
+    required: false
+    default: v0.4.1
+  cache-key:
+    description: Optional cache key suffix to isolate or group jobs
+    required: false
+    default: default
+  cap:
+    description: Local CAS size cap passed to HSTN_CAP (auto-GC keeps cache bounded)
+    required: false
+    default: 4G
+  max-sessions:
+    description: Maximum rolling incremental sessions per compilation unit (HSTN_MAX_UNIT_SESSIONS)
+    required: false
+    default: "2"
+  targets:
+    description: Space- or comma-separated extra Rust targets to install on the pinned nightly sysroot
+    required: false
+    default: ""
+  cranelift:
+    description: Install rustc-codegen-cranelift-preview on supported hosts for --backend=cranelift
+    required: false
+    default: "false"
+  debug:
+    description: Value exported to CARGO_PROFILE_DEV_DEBUG and CARGO_PROFILE_TEST_DEBUG
+    required: false
+    default: "0"
+  cache:
+    description: Cache HSTN_HOME and Cargo registry/git state via actions/cache@v4
+    required: false
+    default: "true"
+  save-cache:
+    description: Save updated cache at job end (set 'false' for restore-only jobs)
+    required: false
+    default: "true"
+  remote-url:
+    description: Optional Warp Remote CAS URL (HSTN_REMOTE_URL)
+    required: false
+    default: ""
+  remote-token:
+    description: Optional Warp Remote CAS bearer token (HSTN_REMOTE_TOKEN)
+    required: false
+    default: ""
+  remote-write:
+    description: Set '1' to publish local hits/misses to Warp Remote CAS (HSTN_REMOTE_WRITE)
+    required: false
+    default: "0"
+  token:
+    description: Optional GitHub token used only when version is 'latest'
+    required: false
+    default: ""
+
+outputs:
+  version:
+    description: Resolved Houston release tag
+    value: ${{ steps.install.outputs.version }}
+  toolchain:
+    description: Pinned nightly toolchain installed side-by-side
+    value: ${{ steps.install.outputs.toolchain }}
+  sysroot:
+    description: Resolved HSTN_SYSROOT directory
+    value: ${{ steps.install.outputs.sysroot }}
+  hstn-home:
+    description: Configured HSTN_HOME directory
+    value: ${{ steps.install.outputs.hstn-home }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install prebuilt Houston and pinned nightly sysroot
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_CAP: ${{ inputs.cap }}
+        INPUT_MAX_SESSIONS: ${{ inputs.max-sessions }}
+        INPUT_TARGETS: ${{ inputs.targets }}
+        INPUT_CRANELIFT: ${{ inputs.cranelift }}
+        INPUT_DEBUG: ${{ inputs.debug }}
+        INPUT_REMOTE_URL: ${{ inputs.remote-url }}
+        INPUT_REMOTE_TOKEN: ${{ inputs.remote-token }}
+        INPUT_REMOTE_WRITE: ${{ inputs.remote-write }}
+        INPUT_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+
+        case "${RUNNER_OS}:${RUNNER_ARCH}" in
+          Linux:X64)     target="x86_64-unknown-linux-gnu"; ext=""; archive="tar.gz" ;;
+          Linux:ARM64)   target="aarch64-unknown-linux-gnu"; ext=""; archive="tar.gz" ;;
+          macOS:ARM64)   target="aarch64-apple-darwin"; ext=""; archive="tar.gz" ;;
+          macOS:X64)     target="x86_64-apple-darwin"; ext=""; archive="tar.gz" ;;
+          Windows:X64)   target="x86_64-pc-windows-msvc"; ext=".exe"; archive="zip" ;;
+          Windows:ARM64) target="aarch64-pc-windows-msvc"; ext=".exe"; archive="zip" ;;
+          *) echo "::error::Unsupported runner ${RUNNER_OS}:${RUNNER_ARCH}" >&2; exit 1 ;;
+        esac
+
+        tag="${INPUT_VERSION}"
+        if [[ "$tag" == "latest" ]]; then
+          auth_args=()
+          if [[ -n "${INPUT_TOKEN}" ]]; then
+            auth_args=(-H "Authorization: Bearer ${INPUT_TOKEN}")
+          fi
+          tag="$(curl -fsSL --retry 5 --retry-all-errors "${auth_args[@]}" \
+            https://api.github.com/repos/207studio-oss/houston/releases/latest \
+            | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+          if [[ -z "$tag" ]]; then
+            echo "::error::Failed to resolve latest Houston release tag" >&2
+            exit 1
+          fi
+        fi
+
+        asset="hstn-${tag}-${target}.${archive}"
+        base_url="https://github.com/207studio-oss/houston/releases/download/${tag}"
+        tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/hstn-install.XXXXXX")"
+        trap 'rm -rf "$tmp"' EXIT
+
+        curl -fsSL --retry 5 --retry-all-errors "${base_url}/${asset}" -o "${tmp}/${asset}"
+        curl -fsSL --retry 5 --retry-all-errors "${base_url}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+
+        expected="$(awk -v f="${asset}" '$2 == f || $2 == "*" f { print $1; exit }' "${tmp}/SHA256SUMS.txt" | tr -d '\r')"
+        if [[ -z "$expected" ]]; then
+          echo "::error::Asset ${asset} missing from SHA256SUMS.txt" >&2
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual="$(sha256sum "${tmp}/${asset}" | awk '{ print $1 }')"
+        else
+          actual="$(shasum -a 256 "${tmp}/${asset}" | awk '{ print $1 }')"
+        fi
+        if [[ "${actual}" != "${expected}" ]]; then
+          echo "::error::SHA256 mismatch for ${asset}: expected ${expected}, got ${actual}" >&2
+          exit 1
+        fi
+
+        if [[ "${archive}" == "tar.gz" ]]; then
+          tar -xzf "${tmp}/${asset}" -C "${tmp}"
+        elif command -v unzip >/dev/null 2>&1; then
+          unzip -qo "${tmp}/${asset}" -d "${tmp}"
+        else
+          pwsh -NoProfile -Command "Expand-Archive -Force -Path '$(cygpath -w "${tmp}/${asset}")' -DestinationPath '$(cygpath -w "${tmp}")'"
+        fi
+
+        stage="${tmp}/hstn-${tag}-${target}"
+        if [[ "${RUNNER_OS}" == "Windows" && -n "${USERPROFILE:-}" ]]; then
+          user_root="$(cygpath -u "${USERPROFILE}")"
+        else
+          user_root="${HOME}"
+        fi
+        install_dir="${user_root}/.local/bin"
+        hstn_home_unix="${user_root}/.cache/hstn"
+        mkdir -p "${install_dir}" "${hstn_home_unix}"
+
+        for bin in hstn hstn-rustc hstn-rustc-driver; do
+          cp "${stage}/${bin}${ext}" "${install_dir}/${bin}${ext}"
+          chmod +x "${install_dir}/${bin}${ext}" 2>/dev/null || true
+        done
+
+        tc="$(awk -F': ' '/^toolchain: / { print $2; exit }' "${stage}/TOOLCHAIN.txt" | tr -d '\r')"
+        if [[ -z "$tc" ]]; then
+          tc="nightly"
+        fi
+
+        rustup_args=(--profile minimal --no-self-update --component rustc-dev --component llvm-tools-preview)
+        if [[ "${INPUT_CRANELIFT}" == "true" && "${target}" != "aarch64-pc-windows-msvc" ]]; then
+          rustup_args+=(--component rustc-codegen-cranelift-preview)
+        fi
+        if [[ -n "${INPUT_TARGETS}" ]]; then
+          for t in ${INPUT_TARGETS//,/ }; do
+            [[ -n "$t" ]] && rustup_args+=(--target "$t")
+          done
+        fi
+        rustup toolchain install "${tc}" "${rustup_args[@]}"
+
+        sysroot="$(rustup run "${tc}" rustc --print sysroot | tr -d '\r')"
+        if [[ -z "${sysroot}" ]]; then
+          echo "::error::Failed to resolve sysroot for ${tc}" >&2
+          exit 1
+        fi
+
+        if [[ "${RUNNER_OS}" == "Windows" ]]; then
+          path_entry="$(cygpath -w "${install_dir}")"
+          hstn_home_native="$(cygpath -w "${hstn_home_unix}")"
+        else
+          path_entry="${install_dir}"
+          hstn_home_native="${hstn_home_unix}"
+        fi
+
+        echo "${path_entry}" >> "${GITHUB_PATH}"
+        {
+          echo "HSTN_SYSROOT=${sysroot}"
+          echo "HSTN_HOME=${hstn_home_native}"
+          echo "HSTN_CAP=${INPUT_CAP}"
+          echo "HSTN_AUTO_GC=1"
+          echo "HSTN_MAX_UNIT_SESSIONS=${INPUT_MAX_SESSIONS}"
+          echo "CARGO_PROFILE_DEV_DEBUG=${INPUT_DEBUG}"
+          echo "CARGO_PROFILE_TEST_DEBUG=${INPUT_DEBUG}"
+          echo "CARGO_TERM_COLOR=always"
+        } >> "${GITHUB_ENV}"
+
+        if [[ -n "${INPUT_REMOTE_URL}" ]]; then
+          {
+            echo "HSTN_REMOTE_URL=${INPUT_REMOTE_URL}"
+            echo "HSTN_REMOTE_WRITE=${INPUT_REMOTE_WRITE}"
+          } >> "${GITHUB_ENV}"
+          if [[ -n "${INPUT_REMOTE_TOKEN}" ]]; then
+            echo "::add-mask::${INPUT_REMOTE_TOKEN}"
+            echo "HSTN_REMOTE_TOKEN=${INPUT_REMOTE_TOKEN}" >> "${GITHUB_ENV}"
+          fi
+        fi
+
+        {
+          echo "version=${tag}"
+          echo "toolchain=${tc}"
+          echo "sysroot=${sysroot}"
+          echo "hstn-home=${hstn_home_native}"
+        } >> "${GITHUB_OUTPUT}"
+
+    - name: Restore and save Houston CAS cache
+      if: inputs.cache == 'true' && inputs.save-cache == 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cache/hstn
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: hstn-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ steps.install.outputs.toolchain }}-${{ inputs.cache-key }}-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          hstn-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ steps.install.outputs.toolchain }}-${{ inputs.cache-key }}-
+          hstn-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ steps.install.outputs.toolchain }}-
+
+    - name: Restore Houston CAS cache (read-only)
+      if: inputs.cache == 'true' && inputs.save-cache != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.cache/hstn
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: hstn-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ steps.install.outputs.toolchain }}-${{ inputs.cache-key }}-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          hstn-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ steps.install.outputs.toolchain }}-${{ inputs.cache-key }}-
+          hstn-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ steps.install.outputs.toolchain }}-
+
+    - name: Verify Houston environment
+      shell: bash
+      run: |
+        set -euo pipefail
+        hstn doctor
+        hstn status

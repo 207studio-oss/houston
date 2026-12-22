@@ -29,6 +29,10 @@ jobs:
             os: macos-15
             ext: ""
             archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            ext: ""
+            archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             ext: ".exe"
@@ -39,8 +43,9 @@ jobs:
             archive: zip
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-12-22
           components: rustc-dev, llvm-tools-preview
       - name: Build release binaries
         shell: bash
@@ -67,6 +72,7 @@ jobs:
           {
             echo "tag: ${tag}"
             echo "target: ${TARGET}"
+            echo "toolchain: nightly-2026-12-22"
             echo "components: rustc-dev,llvm-tools-preview"
             echo ""
             rustc -vV

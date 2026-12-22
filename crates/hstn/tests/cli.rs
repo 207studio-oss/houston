@@ -211,10 +211,10 @@ fn cargo_test_injects_matching_rustdoc_and_skips_shell_wrapper_in_path() {
 
     let wrapper_dir = home.join("wrapper-bin");
     fs::create_dir_all(&wrapper_dir).unwrap();
-    let wrapper_cargo = wrapper_dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let wrapper_cargo = wrapper_dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
         fs::write(&wrapper_cargo, "#!/bin/sh\necho WRAPPER_CALLED >&2\nexit 99\n").unwrap();
         fs::set_permissions(&wrapper_cargo, fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -266,10 +266,10 @@ fn doctor_warns_on_cargo_config_overrides_and_wrapper_and_auto_gc_reclaims() {
 
     let wrapper_dir = home.join("wrapper-bin");
     fs::create_dir_all(&wrapper_dir).unwrap();
-    let wrapper_cargo = wrapper_dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let wrapper_cargo = wrapper_dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
         fs::write(&wrapper_cargo, "#!/bin/sh\nexit 99\n").unwrap();
         fs::set_permissions(&wrapper_cargo, fs::Permissions::from_mode(0o755)).unwrap();
     }

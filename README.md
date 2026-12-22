@@ -95,14 +95,26 @@ cargo run --manifest-path tests/compat/Cargo.toml --release --bin hstn_bench -- 
 
 ## Quickstart
 
-### Option 1: Prebuilt 5-Host Releases (Fastest)
+### Option 1: GitHub Actions (Recommended for CI)
+
+```yaml
+- uses: 207studio-oss/houston@v0.4.1
+  with:
+    cache-key: ci
+    cap: 4G
+- run: hstn cargo test --workspace --locked
+```
+
+Installs SHA256-verified prebuilt binaries for all 6 GitHub-hosted runner platforms (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`, `windows-aarch64`), aligns the exact pinned nightly sysroot side-by-side without replacing `stable` (`clippy`/`fmt`), and caches `HSTN_HOME` via `actions/cache@v4`.
+
+### Option 2: Prebuilt 6-Host Releases
 
 Download prebuilt archives with `SHA256SUMS.txt` from **[GitHub Releases](https://github.com/207studio-oss/houston/releases/latest)** for:
-`macos-aarch64` · `linux-x86_64` · `linux-aarch64` · `windows-x86_64` · `windows-aarch64`.
+`macos-aarch64` · `macos-x86_64` · `linux-x86_64` · `linux-aarch64` · `windows-x86_64` · `windows-aarch64`.
 
 Extract `hstn`, `hstn-rustc`, and `hstn-rustc-driver` side-by-side into `~/.local/bin` (or `%USERPROFILE%\.local\bin` on Windows) and verify with `hstn doctor`.
 
-### Option 2: Build & Install from Source
+### Option 3: Build & Install from Source
 
 Requires a Rust nightly toolchain with `rustc-dev` and `llvm-tools-preview` to compile the pinned driver:
 
