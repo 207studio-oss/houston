@@ -10,6 +10,7 @@ use hstn_core::{
 use hstn_sys::{FileLock, install_new_inode_atomic, write_atomic};
 use serde_json::{Value, json};
 
+use crate::digest_cache::DigestCache;
 use crate::oracle::RootBindings;
 use crate::store::{CasStore, hash_file_streaming};
 
@@ -201,6 +202,16 @@ pub fn hydrate_best_fork_session(
     unit: UnitId,
     bindings: &RootBindings,
 ) -> io::Result<Option<SessionId>> {
+    hydrate_best_fork_session_cached(store, inc_dir, unit, bindings, None)
+}
+
+pub fn hydrate_best_fork_session_cached(
+    store: &CasStore,
+    inc_dir: &Path,
+    unit: UnitId,
+    bindings: &RootBindings,
+    digest_cache: Option<&DigestCache>,
+) -> io::Result<Option<SessionId>> {
     let _gc_lease = store.shared_gc_lease()?;
     let records = load_fork_records(store, unit);
     if records.is_empty() {
@@ -214,11 +225,16 @@ pub fn hydrate_best_fork_session(
         }
     }
 
+    let verify_blob = |d: &Digest| match digest_cache {
+        Some(cache) => cache
+            .hash_file(&store.blob_path(d))
+            .is_ok_and(|actual| actual == *d),
+        None => store.verify_blob(d),
+    };
     let verified: Vec<SessionForkRecord> = records
         .into_iter()
         .filter(|rec| {
-            !rec.session_files.is_empty()
-                && rec.session_files.values().all(|d| store.verify_blob(d))
+            !rec.session_files.is_empty() && rec.session_files.values().all(&verify_blob)
         })
         .collect();
     if verified.is_empty() {
@@ -233,10 +249,14 @@ pub fn hydrate_best_fork_session(
     }
     let mut current_files: BTreeMap<RPath, Digest> = BTreeMap::new();
     for rp in probed_paths {
-        if let Ok(abs) = bindings.resolve(&rp)
-            && let Ok(digest) = hash_file_streaming(&abs)
-        {
-            current_files.insert(rp, digest);
+        if let Ok(abs) = bindings.resolve(&rp) {
+            let hashed = match digest_cache {
+                Some(cache) => cache.hash_file(&abs),
+                None => hash_file_streaming(&abs),
+            };
+            if let Ok(digest) = hashed {
+                current_files.insert(rp, digest);
+            }
         }
     }
 

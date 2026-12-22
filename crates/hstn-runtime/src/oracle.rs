@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use hstn_core::{CanonicalHasher, Digest, InputOracle, InterfaceId, RPath, Root};
 use hstn_sys::{os_bytes_to_path, path_to_os_bytes};
 
+use crate::digest_cache::DigestCache;
 use crate::store::{CasStore, hash_file_streaming};
 
 #[derive(Clone, Debug, Default)]
@@ -86,6 +87,7 @@ impl RootBindings {
 pub struct FsOracle<'a> {
     bindings: RootBindings,
     store: &'a CasStore,
+    digest_cache: Option<&'a DigestCache>,
     env_overrides: Option<BTreeMap<String, Vec<u8>>>,
     spans_map: BTreeMap<InterfaceId, Digest>,
 }
@@ -95,9 +97,15 @@ impl<'a> FsOracle<'a> {
         Self {
             bindings,
             store,
+            digest_cache: None,
             env_overrides: None,
             spans_map: BTreeMap::new(),
         }
+    }
+
+    pub fn with_digest_cache(mut self, cache: &'a DigestCache) -> Self {
+        self.digest_cache = Some(cache);
+        self
     }
 
     pub fn with_env_overrides(mut self, env: BTreeMap<String, Vec<u8>>) -> Self {
@@ -118,7 +126,10 @@ impl<'a> FsOracle<'a> {
 impl InputOracle for FsOracle<'_> {
     fn read_file(&self, path: &RPath) -> Option<Digest> {
         let abs = self.bindings.resolve(path).ok()?;
-        hash_file_streaming(&abs).ok()
+        match self.digest_cache {
+            Some(cache) => cache.hash_file(&abs).ok(),
+            None => hash_file_streaming(&abs).ok(),
+        }
     }
 
     fn exists(&self, path: &RPath) -> bool {
@@ -149,7 +160,12 @@ impl InputOracle for FsOracle<'_> {
     }
 
     fn has_blob(&self, digest: &Digest) -> bool {
-        self.store.verify_blob(digest)
+        match self.digest_cache {
+            Some(cache) => cache
+                .hash_file(&self.store.blob_path(digest))
+                .is_ok_and(|actual| actual == *digest),
+            None => self.store.verify_blob(digest),
+        }
     }
 }
 

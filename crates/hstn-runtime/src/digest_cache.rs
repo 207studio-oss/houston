@@ -50,7 +50,11 @@ impl DigestCache {
             return;
         }
         let slot = self.slot_path(path);
-        let _ = write_atomic(&slot, &encode_record(&stamp, &digest));
+        let record = encode_record(&stamp, &digest);
+        if fs::read(&slot).is_ok_and(|existing| existing == record) {
+            return;
+        }
+        let _ = write_atomic(&slot, &record);
     }
 
     pub fn seed_if_unchanged(&self, path: &Path, before: FileStamp, digest: Digest) {
@@ -64,7 +68,11 @@ impl DigestCache {
             return;
         }
         let slot = self.slot_path(path);
-        let _ = write_atomic(&slot, &encode_record(&after, &digest));
+        let record = encode_record(&after, &digest);
+        if fs::read(&slot).is_ok_and(|existing| existing == record) {
+            return;
+        }
+        let _ = write_atomic(&slot, &record);
     }
 
     fn slot_path(&self, path: &Path) -> PathBuf {

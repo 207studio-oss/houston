@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9,11 +9,49 @@ use hstn_core::{
     decode_view, encode_generation, encode_session, encode_view,
 };
 use hstn_sys::{
-    FileLock, PlacementKind, clone_or_copy_new_inode, install_new_inode_atomic, os_bytes_to_path,
-    remove_read_only_file, set_read_only, unique_staging_path, write_atomic,
+    FileLock, PlacementKind, install_new_inode_atomic, os_bytes_to_path, remove_read_only_file,
+    set_read_only, try_clone_new_inode, unique_staging_path, write_atomic,
 };
 use memchr::memmem;
 use serde_json::{Value, json};
+
+pub const DEFAULT_CAP_BYTES: u64 = 8 << 30;
+pub const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 1 << 30;
+const IO_BUF_BYTES: usize = 256 * 1024;
+const STATS_DELTA_COMPACT_BYTES: u64 = 64 * 1024;
+
+pub fn parse_byte_size(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let num: f64 = s[..split].parse().ok()?;
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    let mult: u64 = match s[split..].trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1 << 10,
+        "m" | "mb" | "mib" => 1 << 20,
+        "g" | "gb" | "gib" => 1 << 30,
+        _ => return None,
+    };
+    Some((num * mult as f64) as u64)
+}
+
+pub fn configured_cap_bytes() -> u64 {
+    std::env::var("HSTN_CAP")
+        .ok()
+        .and_then(|v| parse_byte_size(&v))
+        .unwrap_or(DEFAULT_CAP_BYTES)
+}
+
+pub fn configured_min_free_disk_bytes() -> u64 {
+    std::env::var("HSTN_MIN_FREE_DISK")
+        .ok()
+        .and_then(|v| parse_byte_size(&v))
+        .unwrap_or(DEFAULT_MIN_FREE_DISK_BYTES)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StoreUsage {
@@ -145,46 +183,12 @@ impl CasStore {
             }
             return Ok(());
         }
-        self.bump_stats_hint(|u| {
-            u.blob_bytes = u.blob_bytes.saturating_add(bytes.len() as u64);
-            u.blob_count = u.blob_count.saturating_add(1);
-        });
+        self.append_stats_delta(i64::try_from(bytes.len()).unwrap_or(i64::MAX), 1, 0, 0, 0);
         Ok(())
     }
 
     pub fn put_file(&self, src: &Path) -> io::Result<Digest> {
-        let digest = hash_file_streaming(src)?;
-        let dst = self.blob_path(&digest);
-        if dst.is_file() {
-            if self.verify_blob(&digest) {
-                return Ok(digest);
-            }
-            let _ = remove_read_only_file(&dst);
-        }
-        let parent = dst.parent().unwrap_or(&self.root);
-        fs::create_dir_all(parent)?;
-        let staged = unique_staging_path(parent);
-        if let Err(err) = clone_or_copy_new_inode(src, &staged) {
-            let _ = fs::remove_file(&staged);
-            return Err(err);
-        }
-        let size = fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
-        if let Err(err) = set_read_only(&staged) {
-            let _ = fs::remove_file(&staged);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&staged, &dst) {
-            let _ = remove_read_only_file(&staged);
-            if !self.verify_blob(&digest) {
-                return Err(err);
-            }
-            return Ok(digest);
-        }
-        self.bump_stats_hint(|u| {
-            u.blob_bytes = u.blob_bytes.saturating_add(size);
-            u.blob_count = u.blob_count.saturating_add(1);
-        });
-        Ok(digest)
+        self.put_file_and_scan::<()>(src, &[]).map(|(digest, _)| digest)
     }
 
     pub fn put_file_and_scan<T: Copy + Eq>(
@@ -195,14 +199,24 @@ impl CasStore {
         let staging_dir = self.root.join("blobs").join(".staging");
         fs::create_dir_all(&staging_dir)?;
         let staged = unique_staging_path(&staging_dir);
-        if let Err(err) = clone_or_copy_new_inode(src, &staged) {
-            let _ = fs::remove_file(&staged);
-            return Err(err);
-        }
-        let size = fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
-        let scanned = scan_file_streaming(&staged, needles);
-        let (digest, matched) = match scanned {
-            Ok(v) => v,
+        let (digest, matched, size) = match try_clone_new_inode(src, &staged) {
+            Ok(Some(_)) => {
+                let size = fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
+                match scan_file_streaming(&staged, needles) {
+                    Ok((digest, matched)) => (digest, matched, size),
+                    Err(err) => {
+                        let _ = fs::remove_file(&staged);
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(None) => match copy_and_scan_streaming(src, &staged, needles) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = fs::remove_file(&staged);
+                    return Err(err);
+                }
+            },
             Err(err) => {
                 let _ = fs::remove_file(&staged);
                 return Err(err);
@@ -229,10 +243,7 @@ impl CasStore {
             }
             return Ok((digest, matched));
         }
-        self.bump_stats_hint(|u| {
-            u.blob_bytes = u.blob_bytes.saturating_add(size);
-            u.blob_count = u.blob_count.saturating_add(1);
-        });
+        self.append_stats_delta(i64::try_from(size).unwrap_or(i64::MAX), 1, 0, 0, 0);
         Ok((digest, matched))
     }
 
@@ -263,9 +274,7 @@ impl CasStore {
         let encoded = encode_generation(generation);
         write_atomic(&path, &encoded)?;
         if !existed {
-            self.bump_stats_hint(|u| {
-                u.generation_count = u.generation_count.saturating_add(1);
-            });
+            self.append_stats_delta(0, 0, 1, 0, 0);
         }
         Ok(input_id)
     }
@@ -321,9 +330,7 @@ impl CasStore {
         let existed = path.is_file();
         write_atomic(&path, &encode_session(session))?;
         if !existed {
-            self.bump_stats_hint(|u| {
-                u.session_count = u.session_count.saturating_add(1);
-            });
+            self.append_stats_delta(0, 0, 0, 1, 0);
         }
         Ok(id)
     }
@@ -331,9 +338,7 @@ impl CasStore {
     pub(crate) fn remove_session_file(&self, id: SessionId) -> bool {
         let path = self.session_path(id);
         if fs::remove_file(&path).is_ok() {
-            self.bump_stats_hint(|u| {
-                u.session_count = u.session_count.saturating_sub(1);
-            });
+            self.append_stats_delta(0, 0, 0, -1, 0);
             true
         } else {
             false
@@ -351,9 +356,7 @@ impl CasStore {
         let existed = path.is_file();
         write_atomic(&path, &encode_view(view))?;
         if !existed {
-            self.bump_stats_hint(|u| {
-                u.view_count = u.view_count.saturating_add(1);
-            });
+            self.append_stats_delta(0, 0, 0, 0, 1);
         }
         Ok(path)
     }
@@ -393,7 +396,9 @@ impl CasStore {
     }
 
     pub fn usage_fast(&self) -> io::Result<StoreUsage> {
-        if let Some((usage, _)) = self.read_stats_hint() {
+        if let Some((usage, _, delta_bytes)) = self.read_stats_hint_raw()
+            && delta_bytes <= STATS_DELTA_COMPACT_BYTES
+        {
             return Ok(usage);
         }
         self.usage()
@@ -598,6 +603,7 @@ impl CasStore {
         }
 
         self.prune_dead_session_fork_records(&live_sessions);
+        self.clean_staging_dir();
 
         let now_s = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -626,10 +632,19 @@ impl CasStore {
         self.root.join("stats.json")
     }
 
+    fn stats_delta_path(&self) -> PathBuf {
+        self.root.join("stats.delta")
+    }
+
     fn read_stats_hint(&self) -> Option<(StoreUsage, Option<u64>)> {
+        let (usage, last_gc, _) = self.read_stats_hint_raw()?;
+        Some((usage, last_gc))
+    }
+
+    fn read_stats_hint_raw(&self) -> Option<(StoreUsage, Option<u64>, u64)> {
         let bytes = fs::read(self.stats_path()).ok()?;
         let doc: Value = serde_json::from_slice(&bytes).ok()?;
-        let usage = StoreUsage {
+        let mut usage = StoreUsage {
             blob_bytes: doc["blob_bytes"].as_u64()?,
             blob_count: usize::try_from(doc["blob_count"].as_u64()?).ok()?,
             generation_count: usize::try_from(doc["generation_count"].as_u64()?).ok()?,
@@ -637,7 +652,31 @@ impl CasStore {
             view_count: usize::try_from(doc["view_count"].as_u64()?).ok()?,
         };
         let last_gc = doc["last_gc_unix_s"].as_u64();
-        Some((usage, last_gc))
+        let mut delta_len = 0u64;
+        if let Ok(delta_bytes) = fs::read(self.stats_delta_path()) {
+            delta_len = delta_bytes.len() as u64;
+            if let Ok(text) = std::str::from_utf8(&delta_bytes) {
+                for line in text.lines() {
+                    let mut parts = line.split_ascii_whitespace();
+                    let (Some(bb), Some(bc), Some(gd), Some(sd), Some(vd), None) = (
+                        parts.next().and_then(|s| s.parse::<i64>().ok()),
+                        parts.next().and_then(|s| s.parse::<i64>().ok()),
+                        parts.next().and_then(|s| s.parse::<i64>().ok()),
+                        parts.next().and_then(|s| s.parse::<i64>().ok()),
+                        parts.next().and_then(|s| s.parse::<i64>().ok()),
+                        parts.next(),
+                    ) else {
+                        continue;
+                    };
+                    usage.blob_bytes = apply_delta_u64(usage.blob_bytes, bb);
+                    usage.blob_count = apply_delta_usize(usage.blob_count, bc);
+                    usage.generation_count = apply_delta_usize(usage.generation_count, gd);
+                    usage.session_count = apply_delta_usize(usage.session_count, sd);
+                    usage.view_count = apply_delta_usize(usage.view_count, vd);
+                }
+            }
+        }
+        Some((usage, last_gc, delta_len))
     }
 
     fn write_stats_hint(&self, usage: StoreUsage, last_gc_unix_s: Option<u64>, exact: bool) {
@@ -652,15 +691,47 @@ impl CasStore {
         });
         if let Ok(bytes) = serde_json::to_vec(&doc) {
             let _ = write_atomic(&self.stats_path(), &bytes);
+            if exact && fs::remove_file(self.stats_delta_path()).is_err() {
+                let _ = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(self.stats_delta_path());
+            }
         }
     }
 
-    fn bump_stats_hint(&self, update: impl FnOnce(&mut StoreUsage)) {
-        let Some((mut usage, last_gc)) = self.read_stats_hint() else {
+    fn append_stats_delta(
+        &self,
+        blob_bytes: i64,
+        blob_count: i64,
+        gen_delta: i64,
+        sess_delta: i64,
+        view_delta: i64,
+    ) {
+        let line = format!("{blob_bytes} {blob_count} {gen_delta} {sess_delta} {view_delta}\n");
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.stats_delta_path())
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    fn clean_staging_dir(&self) {
+        let staging_dir = self.root.join("blobs").join(".staging");
+        let Ok(rd) = fs::read_dir(&staging_dir) else {
             return;
         };
-        update(&mut usage);
-        self.write_stats_hint(usage, last_gc, false);
+        for entry in rd.filter_map(Result::ok) {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".hstn-stage-"))
+            {
+                let _ = remove_read_only_file(&entry.path());
+            }
+        }
     }
 
     pub(crate) fn probe_lock_path(&self, probe: ProbeId) -> PathBuf {
@@ -698,6 +769,9 @@ impl CasStore {
         };
         for shard in shards.filter_map(Result::ok) {
             if !shard.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if shard.file_name().to_str().is_some_and(|n| n.starts_with('.')) {
                 continue;
             }
             let Ok(files) = fs::read_dir(shard.path()) else {
@@ -914,6 +988,73 @@ fn generation_is_hard_pinned(generation: &Generation, hard_pinned: &BTreeSet<Dig
         || generation.debug_roots.iter().any(|d| hard_pinned.contains(d))
 }
 
+fn apply_delta_u64(base: u64, delta: i64) -> u64 {
+    if delta >= 0 {
+        base.saturating_add(delta as u64)
+    } else {
+        base.saturating_sub(delta.unsigned_abs())
+    }
+}
+
+fn apply_delta_usize(base: usize, delta: i64) -> usize {
+    if delta >= 0 {
+        base.saturating_add(usize::try_from(delta as u64).unwrap_or(usize::MAX))
+    } else {
+        base.saturating_sub(usize::try_from(delta.unsigned_abs()).unwrap_or(usize::MAX))
+    }
+}
+
+pub(crate) fn copy_and_scan_streaming<T: Copy + Eq>(
+    src: &Path,
+    dst: &Path,
+    needles: &[(T, Vec<u8>)],
+) -> io::Result<(Digest, Vec<T>, u64)> {
+    let finders: Vec<(T, memmem::Finder<'_>)> = needles
+        .iter()
+        .filter(|(_, b)| !b.is_empty())
+        .map(|(tag, b)| (*tag, memmem::Finder::new(b)))
+        .collect();
+    let max_needle = needles
+        .iter()
+        .map(|(_, b)| b.len())
+        .max()
+        .unwrap_or(0);
+    let overlap = max_needle.saturating_sub(1);
+
+    let mut reader = File::open(src)?;
+    let mut writer = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; overlap + IO_BUF_BYTES];
+    let mut carry = 0usize;
+    let mut matched: Vec<T> = Vec::new();
+    let mut written: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf[carry..])?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[carry..carry + n];
+        writer.write_all(chunk)?;
+        written = written.saturating_add(n as u64);
+        hasher.update(chunk);
+        if !finders.is_empty() {
+            let window = &buf[..carry + n];
+            for (tag, finder) in &finders {
+                if !matched.contains(tag) && finder.find(window).is_some() {
+                    matched.push(*tag);
+                }
+            }
+        }
+        if overlap > 0 {
+            let total = carry + n;
+            let keep = total.min(overlap);
+            buf.copy_within(total - keep..total, 0);
+            carry = keep;
+        }
+    }
+    Ok((Digest::from_bytes(*hasher.finalize().as_bytes()), matched, written))
+}
+
 pub fn scan_file_streaming<T: Copy + Eq>(
     path: &Path,
     needles: &[(T, Vec<u8>)],
@@ -932,7 +1073,7 @@ pub fn scan_file_streaming<T: Copy + Eq>(
 
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; overlap + 64 * 1024];
+    let mut buf = vec![0u8; overlap + IO_BUF_BYTES];
     let mut carry = 0usize;
     let mut matched: Vec<T> = Vec::new();
     loop {
@@ -962,7 +1103,7 @@ pub fn scan_file_streaming<T: Copy + Eq>(
 pub fn hash_file_streaming(path: &Path) -> io::Result<Digest> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; IO_BUF_BYTES];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {

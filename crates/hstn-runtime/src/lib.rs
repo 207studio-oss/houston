@@ -14,16 +14,18 @@ pub use remote::{RemoteCas, RemoteConfig, RemoteEndpoint, RemoteHealth};
 pub use server::{CasServerConfig, RunningCasServer, serve_cas_blocking, spawn_cas_server};
 pub use session::{
     SessionForkRecord, crate_dir_has_active_lock, find_updated_crate_dir, has_active_unit_lock,
-    hydrate_best_fork_session, hydrate_fork_session_with_files, prune_incremental_crate_dir,
-    prune_incremental_sessions, prune_unit_fork_records, snapshot_crate_dir_stamps,
-    snapshot_incremental_session, snapshot_incremental_session_for_dir,
+    hydrate_best_fork_session, hydrate_best_fork_session_cached, hydrate_fork_session_with_files,
+    prune_incremental_crate_dir, prune_incremental_sessions, prune_unit_fork_records,
+    snapshot_crate_dir_stamps, snapshot_incremental_session, snapshot_incremental_session_for_dir,
 };
 pub use singleflight::{
     ProducerGuard, SingleflightOutcome, enter_singleflight, enter_singleflight_with_remote,
     lookup_validated,
 };
 pub use store::{
-    CasStore, GcReport, IntegrityReport, StoreUsage, hash_file_streaming, scan_file_streaming,
+    CasStore, DEFAULT_CAP_BYTES, DEFAULT_MIN_FREE_DISK_BYTES, GcReport, IntegrityReport,
+    StoreUsage, configured_cap_bytes, configured_min_free_disk_bytes, hash_file_streaming,
+    parse_byte_size, scan_file_streaming,
 };
 
 #[cfg(test)]
@@ -468,7 +470,7 @@ mod tests {
         let dir = temp_dir("cow-scan");
         let store = CasStore::open(dir.join("store")).unwrap();
         let needle = b"hstn-boundary-secret-root-path";
-        let mut payload = vec![b'x'; 64 * 1024 - 10];
+        let mut payload = vec![b'x'; 256 * 1024 - 10];
         payload.extend_from_slice(needle);
         payload.extend_from_slice(&vec![b'y'; 4096]);
         let src = dir.join("big.rlib");
@@ -1121,6 +1123,184 @@ mod tests {
                 .is_some()
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_delta_accumulates_subtracts_compacts_and_gc_cleans_staging() {
+        let dir = temp_dir("stats-delta");
+        let store = CasStore::open(dir.join("store")).unwrap();
+        let delta_path = store.root().join("stats.delta");
+        assert!(!delta_path.exists());
+
+        let b1 = store.put_bytes(&vec![0x11; 1024]).unwrap();
+        let b2 = store.put_bytes(&vec![0x22; 2048]).unwrap();
+        assert!(delta_path.is_file());
+
+        let sess = Session {
+            base: None,
+            depgraph: b1,
+            qcache: b2,
+            products: vec![],
+        };
+        let sid = store.publish_session(&sess).unwrap();
+        let u1 = store.usage_fast().unwrap();
+        assert_eq!(u1.blob_bytes, 3072);
+        assert_eq!(u1.blob_count, 2);
+        assert_eq!(u1.session_count, 1);
+
+        assert!(store.remove_session_file(sid));
+        let u2 = store.usage_fast().unwrap();
+        assert_eq!(u2.session_count, 0);
+        assert_eq!(u2.blob_bytes, 3072);
+        assert_eq!(store.estimated_blob_bytes(), Some(3072));
+
+        let exact = store.usage().unwrap();
+        assert_eq!(exact, u2);
+        assert!(!delta_path.exists());
+
+        let b3 = store.put_bytes(&vec![0x33; 512]).unwrap();
+        assert!(delta_path.is_file());
+        let pad_line = "0 0 0 0 0\n";
+        let mut big_delta = fs::read(&delta_path).unwrap();
+        while big_delta.len() <= 64 * 1024 {
+            big_delta.extend_from_slice(pad_line.as_bytes());
+        }
+        fs::write(&delta_path, &big_delta).unwrap();
+        assert_eq!(store.estimated_blob_bytes(), Some(3584));
+        let compacted = store.usage_fast().unwrap();
+        assert_eq!(compacted.blob_bytes, 3584);
+        assert_eq!(compacted.blob_count, 3);
+        assert!(!delta_path.exists());
+
+        let staging_dir = store.root().join("blobs").join(".staging");
+        fs::create_dir_all(&staging_dir).unwrap();
+        let stale_stage = staging_dir.join(".hstn-stage-9999-0-1");
+        fs::write(&stale_stage, b"leftover").unwrap();
+        hstn_sys::set_read_only(&stale_stage).unwrap();
+
+        let _ = b3;
+        let report = store.gc(0, &[]).unwrap();
+        assert_eq!(report.bytes_after, 0);
+        assert!(!stale_stage.exists());
+        assert!(!delta_path.exists());
+        assert_eq!(store.usage_fast().unwrap().blob_count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_and_scan_streaming_copies_hashes_and_catches_256k_boundary() {
+        let dir = temp_dir("single-pass-copy");
+        let needle = b"hstn-256k-boundary-marker";
+        let mut payload = vec![b'a'; 256 * 1024 - 8];
+        payload.extend_from_slice(needle);
+        payload.extend_from_slice(&vec![b'b'; 8192]);
+        let src = dir.join("src.rlib");
+        let dst = dir.join("dst.rlib");
+        fs::write(&src, &payload).unwrap();
+
+        let (digest, matched, written) =
+            store::copy_and_scan_streaming(&src, &dst, &[(Root::Ws, needle.to_vec())]).unwrap();
+        assert_eq!(digest, Digest::hash_bytes(&payload));
+        assert_eq!(matched, vec![Root::Ws]);
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn digest_cache_oracle_and_fork_hydration_validate_and_detect_corruption() {
+        let dir = temp_dir("oracle-digest-cache");
+        let ws = dir.join("ws");
+        let target = dir.join("target");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let src_file = ws.join("src/lib.rs");
+        fs::write(&src_file, b"pub fn x() -> u32 { 1 }\n").unwrap();
+
+        let store = CasStore::open(dir.join("store")).unwrap();
+        let cache = DigestCache::open(store.root());
+        let rmeta = store.put_bytes(b"rmeta-cached-payload").unwrap();
+        let spans = store.put_bytes(b"").unwrap();
+        let diag = store.put_bytes(b"{}").unwrap();
+        cache.seed(&store.blob_path(&rmeta), rmeta);
+        cache.seed(&store.blob_path(&spans), spans);
+        cache.seed(&store.blob_path(&diag), diag);
+
+        let src_rpath = RPath::from_utf8(Root::Ws, "src/lib.rs").unwrap();
+        let src_digest = cache.hash_file(&src_file).unwrap();
+        let unit = sample_unit("cached_demo", TargetKind::Lib).unit_id();
+        let probe = ProbeSpec {
+            bundle: Digest::hash_bytes(b"b"),
+            host: "h".into(),
+            linker_id: Digest::hash_bytes(b"l"),
+            unit_id: unit,
+            args: vec![],
+            externs: ExternMap::default(),
+        }
+        .probe_id();
+        let generation = Generation {
+            probe,
+            reads: vec![Read::File {
+                path: src_rpath.clone(),
+                digest: src_digest,
+            }],
+            interface: Interface { rmeta },
+            body: Body {
+                members: vec![ArchiveMember {
+                    name: "lib.rmeta".into(),
+                    digest: rmeta,
+                }],
+                spans,
+                debug: vec![],
+            },
+            diagnostics: diag,
+            session: None,
+            debug_roots: vec![],
+        };
+        store.publish_generation(&generation).unwrap();
+
+        let bindings = RootBindings::new()
+            .with_root(Root::Ws, &ws)
+            .with_root(Root::Target, &target);
+        let oracle = FsOracle::new(bindings.clone(), &store).with_digest_cache(&cache);
+        assert!(lookup_validated(&store, probe, &oracle).unwrap().is_some());
+
+        thread::sleep(Duration::from_millis(25));
+        let blob_path = store.blob_path(&rmeta);
+        hstn_sys::set_owner_writable(&blob_path).unwrap();
+        fs::write(&blob_path, b"corrupted-bytes").unwrap();
+        assert!(lookup_validated(&store, probe, &oracle).unwrap().is_none());
+
+        let inc_a = dir.join("inc-a");
+        let sess_dir = inc_a.join("cached_demo-111").join("s-0001-aaa-final");
+        fs::create_dir_all(&sess_dir).unwrap();
+        fs::write(sess_dir.join("dep-graph.bin"), b"dg-cached").unwrap();
+        fs::write(sess_dir.join("query-cache.bin"), b"qc-cached").unwrap();
+        let files_map: BTreeMap<_, _> = [(src_rpath, src_digest)].into_iter().collect();
+        let sid = snapshot_incremental_session(&store, &inc_a, "cached_demo", unit, files_map)
+            .unwrap()
+            .unwrap();
+
+        let inc_b = dir.join("inc-b");
+        fs::create_dir_all(&inc_b).unwrap();
+        let hydrated =
+            hydrate_best_fork_session_cached(&store, &inc_b, unit, &bindings, Some(&cache))
+                .unwrap();
+        assert_eq!(hydrated, Some(sid));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn available_disk_bytes_and_byte_size_parser_work() {
+        let dir = temp_dir("disk-parse");
+        assert!(hstn_sys::available_disk_bytes(&dir).unwrap() > 0);
+        assert_eq!(parse_byte_size("0"), Some(0));
+        assert_eq!(parse_byte_size("1G"), Some(1 << 30));
+        assert_eq!(parse_byte_size("512MiB"), Some(512 << 20));
+        assert_eq!(parse_byte_size("bad"), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
