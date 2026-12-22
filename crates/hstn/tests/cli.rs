@@ -184,6 +184,176 @@ fn cargo_subcommand_propagates_driver_and_clears_inherited_wrappers() {
         stderr.contains(&real_rustc.to_string_lossy().into_owned()),
         "{stderr}"
     );
+    assert!(stderr.contains("hit=0 fork=0 miss=0"), "{stderr}");
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cargo_test_injects_matching_rustdoc_and_skips_shell_wrapper_in_path() {
+    let home = temp_home("doctest-wrapper");
+    let proj = home.join("proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"doc_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("src/lib.rs"),
+        "/// ```\n/// assert_eq!(doc_demo::add(2, 3), 5);\n/// ```\npub fn add(a: u32, b: u32) -> u32 { a + b }\n",
+    )
+    .unwrap();
+
+    let cargo_bin = Path::new(env!("CARGO"));
+    let real_rustc = cargo_bin.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+    assert!(real_rustc.is_file());
+
+    let wrapper_dir = home.join("wrapper-bin");
+    fs::create_dir_all(&wrapper_dir).unwrap();
+    let wrapper_cargo = wrapper_dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&wrapper_cargo, "#!/bin/sh\necho WRAPPER_CALLED >&2\nexit 99\n").unwrap();
+        fs::set_permissions(&wrapper_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_entries = vec![wrapper_dir.clone()];
+    if let Some(real_dir) = cargo_bin.parent() {
+        path_entries.push(real_dir.to_path_buf());
+    }
+    path_entries.extend(std::env::split_paths(&orig_path));
+    let combined_path = std::env::join_paths(path_entries).unwrap();
+
+    let target_dir = home.join("target");
+    let out = Command::new(HSTN)
+        .args(["cargo", "test", "--doc", "--target-dir"])
+        .arg(&target_dir)
+        .current_dir(&proj)
+        .env("HSTN_HOME", &home)
+        .env("HSTN_RUSTC", &real_rustc)
+        .env("PATH", &combined_path)
+        .env("RUSTDOC", "nonexistent-wrong-rustdoc")
+        .env("CARGO_BUILD_RUSTDOC", "nonexistent-wrong-rustdoc")
+        .env_remove("HSTN_CARGO")
+        .env_remove("HSTN_SYSROOT")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!stderr.contains("WRAPPER_CALLED"), "{stderr}");
+    assert!(!stderr.contains("E0514"), "{stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+    assert!(stderr.contains("hit=0 fork=0 miss=0"), "{stderr}");
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn doctor_warns_on_cargo_config_overrides_and_wrapper_and_auto_gc_reclaims() {
+    let home = temp_home("doctor-autogc");
+    let fake_cargo_home = home.join("cargo-home");
+    fs::create_dir_all(&fake_cargo_home).unwrap();
+    fs::write(
+        fake_cargo_home.join("config.toml"),
+        "[build]\nrustc = \"custom-gate-rustc\"\ntarget-dir = \"shared-target\"\n",
+    )
+    .unwrap();
+
+    let wrapper_dir = home.join("wrapper-bin");
+    fs::create_dir_all(&wrapper_dir).unwrap();
+    let wrapper_cargo = wrapper_dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&wrapper_cargo, "#!/bin/sh\nexit 99\n").unwrap();
+        fs::set_permissions(&wrapper_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let cargo_bin = Path::new(env!("CARGO"));
+    let real_rustc = cargo_bin.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_entries = vec![wrapper_dir];
+    if let Some(real_dir) = cargo_bin.parent() {
+        path_entries.push(real_dir.to_path_buf());
+    }
+    path_entries.extend(std::env::split_paths(&orig_path));
+    let combined_path = std::env::join_paths(path_entries).unwrap();
+
+    let doctor = Command::new(HSTN)
+        .args(["doctor"])
+        .env("HSTN_HOME", &home)
+        .env("CARGO_HOME", &fake_cargo_home)
+        .env("HSTN_RUSTC", &real_rustc)
+        .env("PATH", &combined_path)
+        .env_remove("HSTN_CARGO")
+        .output()
+        .unwrap();
+    let doc_out = String::from_utf8_lossy(&doctor.stdout);
+    assert!(doctor.status.success(), "{}", String::from_utf8_lossy(&doctor.stderr));
+    assert!(doc_out.contains("sets rustc ="), "{doc_out}");
+    assert!(doc_out.contains("sets shared target-dir ="), "{doc_out}");
+    #[cfg(unix)]
+    assert!(doc_out.contains("is a shell wrapper"), "{doc_out}");
+    assert!(doc_out.contains("toolchain: rustc="), "{doc_out}");
+    assert!(doc_out.contains("rustdoc:"), "{doc_out}");
+
+    let store = CasStore::open(home.clone()).unwrap();
+    let orphan = store.put_bytes(&vec![0x77; 16 * 1024]).unwrap();
+    assert!(store.has_blob(&orphan));
+
+    let run_log = home.join("ext.log");
+    fs::write(&run_log, "hit old\n").unwrap();
+    let out = Command::new(HSTN)
+        .args(["cargo", "--version"])
+        .env("HSTN_HOME", &home)
+        .env("HSTN_RUSTC", &real_rustc)
+        .env("HSTN_CAP", "4096")
+        .env("HSTN_RUN_LOG", &run_log)
+        .env("PATH", &combined_path)
+        .env_remove("HSTN_CARGO")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("hit=0 fork=0 miss=0"), "{stderr}");
+    assert!(stderr.contains("hstn auto-gc:"), "{stderr}");
+    assert!(!store.has_blob(&orphan));
+    assert_eq!(fs::read_to_string(&run_log).unwrap(), "hit old\n");
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cargo_auto_selects_sysroot_cargo_over_path_and_reports_run_log_counts() {
+    let home = temp_home("cranelift-sysroot");
+    let sysroot_dir = home.join("fake-sysroot");
+    let sysroot_bin = sysroot_dir.join("bin");
+    fs::create_dir_all(&sysroot_bin).unwrap();
+    let cargo_bin = Path::new(env!("CARGO"));
+    let real_rustc = cargo_bin.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(cargo_bin, sysroot_bin.join(format!("cargo{}", std::env::consts::EXE_SUFFIX))).unwrap();
+
+    let empty_path = home.join("empty-path");
+    fs::create_dir_all(&empty_path).unwrap();
+
+    let out = Command::new(HSTN)
+        .args(["cargo", "--version"])
+        .env("HSTN_HOME", &home)
+        .env("HSTN_RUSTC", &real_rustc)
+        .env("HSTN_SYSROOT", &sysroot_dir)
+        .env("PATH", &empty_path)
+        .env_remove("HSTN_CARGO")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("cargo "), "{stdout}");
 
     let _ = fs::remove_dir_all(&home);
 }

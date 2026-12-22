@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
@@ -9,7 +9,9 @@ use hstn_runtime::{
     CasServerConfig, CasStore, RemoteCas, RemoteConfig, RemoteEndpoint, RssStore,
     live_host_budget, serve_cas_blocking,
 };
-use hstn_sys::{host_profile, is_executable_file, memory_snapshot, wait_with_maxrss};
+use hstn_sys::{
+    host_profile, is_executable_file, memory_snapshot, unique_staging_path, wait_with_maxrss,
+};
 
 const DEFAULT_CAP_BYTES: u64 = 8 << 30;
 
@@ -83,9 +85,14 @@ fn configured_cap() -> u64 {
         .unwrap_or(DEFAULT_CAP_BYTES)
 }
 
-fn cmd_status(home: &Path) -> io::Result<()> {
+fn cmd_status(home: &Path, args: &[OsString]) -> io::Result<()> {
+    let exact = args.iter().any(|a| a == "--exact");
     let store = CasStore::open(home.to_path_buf())?;
-    let usage = store.usage()?;
+    let usage = if exact {
+        store.usage()?
+    } else {
+        store.usage_fast()?
+    };
     let profile = host_profile();
     let snap = memory_snapshot()?;
     let rss = RssStore::open(home)?;
@@ -129,9 +136,14 @@ fn cmd_status(home: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn cmd_du(home: &Path) -> io::Result<()> {
+fn cmd_du(home: &Path, args: &[OsString]) -> io::Result<()> {
+    let exact = args.iter().any(|a| a == "--exact");
     let store = CasStore::open(home.to_path_buf())?;
-    let usage = store.usage()?;
+    let usage = if exact {
+        store.usage()?
+    } else {
+        store.usage_fast()?
+    };
     println!(
         "store: {} in {} blobs, {} generations, {} sessions, {} views · cap {}",
         human_bytes(usage.blob_bytes),
@@ -205,7 +217,7 @@ fn cmd_doctor(home: &Path) -> io::Result<()> {
     let store = CasStore::open(home.to_path_buf())?;
     let profile = host_profile();
     let budget = live_host_budget()?;
-    let usage = store.usage()?;
+    let usage = store.usage_fast()?;
     let rss = RssStore::open(home)?;
 
     println!("hstn doctor");
@@ -273,11 +285,232 @@ fn cmd_doctor(home: &Path) -> io::Result<()> {
                 cfg.display()
             );
         }
+        if let Some(val) = cargo_config_key(&text, "rustc") {
+            warned = true;
+            println!(
+                "  warning: global cargo config ({}) sets rustc = {} (hstn cargo overrides it via RUSTC/CARGO_BUILD_RUSTC)",
+                cfg.display(),
+                val
+            );
+        }
+        if let Some(val) = cargo_config_key(&text, "target-dir") {
+            warned = true;
+            println!(
+                "  warning: global cargo config ({}) sets shared target-dir = {} (isolate CARGO_TARGET_DIR per worktree for heavy parallel builds)",
+                cfg.display(),
+                val
+            );
+        }
         if !warned {
             println!("  cargo config: {} (ok)", cfg.display());
         }
     }
+
+    if let Some(first_cargo) = first_cargo_in_path()
+        && is_shell_script(&first_cargo)
+    {
+        println!(
+            "  note: first cargo in PATH ({}) is a shell wrapper; hstn cargo bypasses it automatically",
+            first_cargo.display()
+        );
+    }
+
+    match resolve_hstn_rustc() {
+        Ok(driver) => {
+            let sysroot = resolve_driver_sysroot(&driver);
+            let cargo_bin = resolve_cargo_bin(sysroot.as_deref(), false);
+            let rustdoc_bin = resolve_rustdoc_bin(sysroot.as_deref());
+            let rustc_ver = query_tool_version(&driver);
+            let cargo_ver = query_tool_version(Path::new(&cargo_bin));
+            let rustdoc_ver = rustdoc_bin.as_deref().and_then(query_tool_version);
+            println!(
+                "  toolchain: rustc={} ({})",
+                driver.display(),
+                rustc_ver.as_deref().unwrap_or("unknown")
+            );
+            println!(
+                "  cargo: {} ({})",
+                Path::new(&cargo_bin).display(),
+                cargo_ver.as_deref().unwrap_or("unknown")
+            );
+            match (&rustdoc_bin, &rustdoc_ver) {
+                (Some(rd), Some(ver)) => println!("  rustdoc: {} ({ver})", rd.display()),
+                (Some(rd), None) => println!("  rustdoc: {} (unknown)", rd.display()),
+                (None, _) => println!("  warning: matching rustdoc not found in hstn-rustc sysroot"),
+            }
+            if let (Some(rv), Some(dv)) = (
+                rustc_ver.as_deref().and_then(extract_version_token),
+                rustdoc_ver.as_deref().and_then(extract_version_token),
+            ) && rv != dv
+            {
+                println!(
+                    "  warning: toolchain mismatch between hstn-rustc ({rv}) and rustdoc ({dv})"
+                );
+            }
+            if let (Some(rv), Some(cv)) = (
+                rustc_ver.as_deref().and_then(extract_version_token),
+                cargo_ver.as_deref().and_then(extract_version_token),
+            ) && rv.contains("nightly") != cv.contains("nightly")
+            {
+                println!(
+                    "  warning: channel mismatch between hstn-rustc ({rv}) and cargo ({cv})"
+                );
+            }
+        }
+        Err(err) => {
+            println!("  warning: hstn-rustc unresolved ({err})");
+        }
+    }
     Ok(())
+}
+
+fn cargo_config_key(text: &str, key: &str) -> Option<String> {
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        if lhs.trim() == key {
+            let val = rhs.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_shell_script(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && magic == *b"#!"
+}
+
+fn first_cargo_in_path() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let bin_name = format!("cargo{}", std::env::consts::EXE_SUFFIX);
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(&bin_name);
+        if is_runnable_driver(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_real_cargo_in_path() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let bin_name = format!("cargo{}", std::env::consts::EXE_SUFFIX);
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(&bin_name);
+        if is_runnable_driver(&candidate) && !is_shell_script(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_driver_sysroot(driver: &Path) -> Option<PathBuf> {
+    if let Some(sr) = std::env::var_os("HSTN_SYSROOT").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(sr);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let out = Command::new(driver).args(["--print", "sysroot"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    p.is_dir().then_some(p)
+}
+
+fn resolve_rustdoc_bin(sysroot: Option<&Path>) -> Option<PathBuf> {
+    if let Some(rd) = std::env::var_os("HSTN_RUSTDOC").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(rd);
+        if is_runnable_driver(&p) {
+            return Some(p);
+        }
+    }
+    let sr = sysroot?;
+    let candidate = sr
+        .join("bin")
+        .join(format!("rustdoc{}", std::env::consts::EXE_SUFFIX));
+    is_runnable_driver(&candidate).then_some(candidate)
+}
+
+fn resolve_cargo_bin(sysroot: Option<&Path>, explicit_toolchain_arg: bool) -> OsString {
+    if let Some(explicit) = std::env::var_os("HSTN_CARGO").filter(|v| !v.is_empty()) {
+        return explicit;
+    }
+    if !explicit_toolchain_arg
+        && let Some(sr) = sysroot
+    {
+        let candidate = sr
+            .join("bin")
+            .join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+        if is_runnable_driver(&candidate) && !is_shell_script(&candidate) {
+            return candidate.into_os_string();
+        }
+    }
+    if let Some(real) = find_real_cargo_in_path() {
+        return real.into_os_string();
+    }
+    OsString::from("cargo")
+}
+
+fn query_tool_version(bin: &Path) -> Option<String> {
+    let out = Command::new(bin).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8(out.stdout)
+        .ok()?
+        .lines()
+        .next()?
+        .trim()
+        .to_string();
+    (!line.is_empty()).then_some(line)
+}
+
+fn extract_version_token(version_line: &str) -> Option<&str> {
+    version_line.split_whitespace().nth(1)
+}
+
+#[derive(Default)]
+struct RunEventCounts {
+    hit: usize,
+    fork: usize,
+    miss: usize,
+    private: usize,
+}
+
+fn parse_run_log_counts(path: &Path, start_offset: u64) -> RunEventCounts {
+    let Ok(bytes) = fs::read(path) else {
+        return RunEventCounts::default();
+    };
+    let slice = bytes.get(start_offset as usize..).unwrap_or(&[]);
+    let text = String::from_utf8_lossy(slice);
+    let mut counts = RunEventCounts::default();
+    for line in text.lines() {
+        if line.starts_with("hit ") {
+            counts.hit += 1;
+        } else if line.starts_with("fork-hit ") {
+            counts.fork += 1;
+        } else if line.starts_with("miss ") {
+            counts.miss += 1;
+        } else if line.starts_with("private ") {
+            counts.private += 1;
+        }
+    }
+    counts
 }
 
 fn is_runnable_driver(path: &Path) -> bool {
@@ -408,19 +641,40 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
     }
 
     let driver = resolve_hstn_rustc()?;
-    let cargo_bin = std::env::var_os("HSTN_CARGO")
+    let sysroot = resolve_driver_sysroot(&driver);
+    let cargo_bin = resolve_cargo_bin(sysroot.as_deref(), insert_at > 0);
+    let rustdoc_bin = resolve_rustdoc_bin(sysroot.as_deref());
+
+    let external_log = std::env::var_os("HSTN_RUN_LOG")
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| OsString::from("cargo"));
+        .map(PathBuf::from);
+    let (run_log_path, run_log_offset, owns_run_log) = match external_log {
+        Some(path) => {
+            let offset = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            (path, offset, false)
+        }
+        None => {
+            let leases_dir = home.join("leases");
+            let _ = fs::create_dir_all(&leases_dir);
+            (unique_staging_path(&leases_dir), 0, true)
+        }
+    };
+
     let started = Instant::now();
     let mut cmd = Command::new(&cargo_bin);
     cmd.args(&cargo_args)
         .env("HSTN_HOME", home)
+        .env("HSTN_RUN_LOG", &run_log_path)
         .env("RUSTC", &driver)
         .env("CARGO_BUILD_RUSTC", &driver)
         .env("RUSTC_WRAPPER", "")
         .env("CARGO_BUILD_RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
         .env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "");
+    if let Some(ref rustdoc) = rustdoc_bin {
+        cmd.env("RUSTDOC", rustdoc)
+            .env("CARGO_BUILD_RUSTDOC", rustdoc);
+    }
     if no_reuse {
         cmd.env("HSTN_NO_REUSE", "1");
     }
@@ -440,15 +694,51 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
     }
     let child = cmd.spawn()?;
     let res = wait_with_maxrss(child)?;
+    let counts = parse_run_log_counts(&run_log_path, run_log_offset);
+    if owns_run_log {
+        let _ = fs::remove_file(&run_log_path);
+    }
+    let cache_summary = if counts.private > 0 {
+        format!(
+            "hit={} fork={} miss={} private={}",
+            counts.hit, counts.fork, counts.miss, counts.private
+        )
+    } else {
+        format!(
+            "hit={} fork={} miss={}",
+            counts.hit, counts.fork, counts.miss
+        )
+    };
     eprintln!(
-        "hstn: {:.2} s · peak {} · reuse={} · virtual_ws={} · checksum={} · backend={}",
+        "hstn: {:.2} s · peak {} · {} · reuse={} · virtual_ws={} · checksum={} · backend={}",
         started.elapsed().as_secs_f64(),
         human_bytes(res.max_rss_bytes),
+        cache_summary,
         if no_reuse { "off" } else { "on" },
         if virtual_ws { "on" } else { "off" },
         if checksum_freshness { "on" } else { "off" },
         backend
     );
+    if std::env::var_os("HSTN_AUTO_GC").is_none_or(|v| v != "0")
+        && let Ok(store) = CasStore::open(home.to_path_buf())
+    {
+        let cap = configured_cap();
+        let threshold = cap.saturating_add(cap / 4);
+        if store
+            .estimated_blob_bytes()
+            .is_some_and(|est| est > threshold)
+            && let Ok(Some(rep)) = store.try_gc_nonblocking(cap, &[])
+            && (rep.removed_blobs > 0 || rep.removed_generations > 0 || rep.removed_sessions > 0)
+        {
+            eprintln!(
+                "hstn auto-gc: {} -> {} · {} blobs removed · cap {}",
+                human_bytes(rep.bytes_before),
+                human_bytes(rep.bytes_after),
+                rep.removed_blobs,
+                human_bytes(cap)
+            );
+        }
+    }
     Ok(ExitCode::from(res.status.code().unwrap_or(1) as u8))
 }
 
@@ -514,8 +804,8 @@ fn main() -> ExitCode {
     let home = hstn_home();
     let rest = &args[1..];
     let res: io::Result<ExitCode> = match sub {
-        "status" => cmd_status(&home).map(|()| ExitCode::SUCCESS),
-        "du" => cmd_du(&home).map(|()| ExitCode::SUCCESS),
+        "status" => cmd_status(&home, rest).map(|()| ExitCode::SUCCESS),
+        "du" => cmd_du(&home, rest).map(|()| ExitCode::SUCCESS),
         "gc" => cmd_gc(&home, rest).map(|()| ExitCode::SUCCESS),
         "doctor" => cmd_doctor(&home).map(|()| ExitCode::SUCCESS),
         "verify" => cmd_verify(&home),
@@ -543,5 +833,27 @@ mod tests {
         assert_eq!(parse_size("2.5G"), Some(((2.5) * (1u64 << 30) as f64) as u64));
         assert_eq!(parse_size("10MiB"), Some(10 << 20));
         assert_eq!(parse_size("bad"), None);
+    }
+
+    #[test]
+    fn parse_run_log_counts_respects_offset_and_event_kinds() {
+        let path = std::env::temp_dir().join(format!("hstn-runlog-{}.log", std::process::id()));
+        let prefix = "hit stale\n";
+        let body = "hit alpha\nhit beta\nfork-hit gamma\nmiss gamma\nprivate delta unshareable\n";
+        fs::write(&path, format!("{prefix}{body}")).unwrap();
+        let c = parse_run_log_counts(&path, prefix.len() as u64);
+        assert_eq!(c.hit, 2);
+        assert_eq!(c.fork, 1);
+        assert_eq!(c.miss, 1);
+        assert_eq!(c.private, 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cargo_config_key_ignores_comments_and_extracts_values() {
+        let cfg = "# rustc = \"ignored\"\n[build]\nrustc = \"gate-rustc\" # trailing\ntarget-dir = \"shared\"\n";
+        assert_eq!(cargo_config_key(cfg, "rustc").as_deref(), Some("\"gate-rustc\""));
+        assert_eq!(cargo_config_key(cfg, "target-dir").as_deref(), Some("\"shared\""));
+        assert_eq!(cargo_config_key(cfg, "jobs"), None);
     }
 }
