@@ -16,13 +16,14 @@ use hstn_core::{
 };
 use hstn_runtime::{
     CasStore, DigestCache, FsOracle, LeaseTable, RemoteCas, RssStore, SingleflightOutcome,
-    enter_singleflight_with_remote, find_updated_crate_dir, has_active_unit_lock,
-    hydrate_best_fork_session, live_host_budget, prune_incremental_crate_dir,
-    snapshot_crate_dir_stamps, snapshot_incremental_session_for_dir,
+    configured_cap_bytes, configured_min_free_disk_bytes, enter_singleflight_with_remote,
+    find_updated_crate_dir, has_active_unit_lock, hydrate_best_fork_session_cached,
+    live_host_budget, prune_incremental_crate_dir, snapshot_crate_dir_stamps,
+    snapshot_incremental_session_for_dir,
 };
 use hstn_sys::{
-    configure_driver_environment, file_stamp, install_new_inode_atomic, is_executable_file,
-    os_bytes_to_path, unique_staging_path, wait_with_maxrss, write_atomic,
+    available_disk_bytes, configure_driver_environment, file_stamp, install_new_inode_atomic,
+    is_executable_file, os_bytes_to_path, unique_staging_path, wait_with_maxrss, write_atomic,
 };
 use serde_json::{Value, json};
 
@@ -564,6 +565,7 @@ fn ingest_traced_compile(
             }
             digest
         };
+        digest_cache.seed(&store.blob_path(&blob), blob);
         if primary_blob.is_none() && !is_dep_info {
             primary_blob = Some(blob);
         }
@@ -599,6 +601,7 @@ fn ingest_traced_compile(
 
     let rmeta = primary_blob.unwrap_or_else(|| members[0].digest);
     let spans = store.put_bytes(b"")?;
+    digest_cache.seed(&store.blob_path(&spans), spans);
     let diag_doc = json!({
         "stdout": replace_roots_with_tokens(stdout_str, &job.bindings, &job.extra_filename),
         "stderr": replace_roots_with_tokens(stderr_str, &job.bindings, &job.extra_filename),
@@ -607,6 +610,7 @@ fn ingest_traced_compile(
     let diag_bytes = serde_json::to_vec(&diag_doc)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let diagnostics = store.put_bytes(&diag_bytes)?;
+    digest_cache.seed(&store.blob_path(&diagnostics), diagnostics);
 
     let generation = Generation {
         probe: job.probe_id,
@@ -793,7 +797,7 @@ fn run_shareable(
         log_event(&format!("private {} store-error", job.crate_name));
         return run_driver_passthrough(effective_args, sysroot);
     };
-    let oracle = FsOracle::new(job.bindings.clone(), &store);
+    let oracle = FsOracle::new(job.bindings.clone(), &store).with_digest_cache(digest_cache);
     let remote = RemoteCas::from_env(&home);
 
     match enter_singleflight_with_remote(&store, job.probe_id, &oracle, remote.as_ref()) {
@@ -832,9 +836,15 @@ fn run_shareable(
             };
             let forked_base = if isolated_inc.is_none() {
                 job.incremental_dir.as_deref().and_then(|inc| {
-                    hydrate_best_fork_session(&store, inc, job.unit_id, &job.bindings)
-                        .ok()
-                        .flatten()
+                    hydrate_best_fork_session_cached(
+                        &store,
+                        inc,
+                        job.unit_id,
+                        &job.bindings,
+                        Some(digest_cache),
+                    )
+                    .ok()
+                    .flatten()
                 })
             } else {
                 None
@@ -905,42 +915,75 @@ fn run_shareable(
                         if let Some(rss) = &rss_store {
                             let _ = rss.record(rss_key, max_rss);
                         }
-                        let parsed_trace: Option<CompileTrace> =
-                            read_bounded_trace(&trace_file).ok();
-                        let new_session = if isolated_inc.is_none() {
-                            job.incremental_dir.as_deref().and_then(|inc| {
-                                let trace = parsed_trace.as_ref()?;
-                                let ws_files = extract_traced_ws_files(trace, job);
-                                let exact_dir = before_stamps
-                                    .as_ref()
-                                    .and_then(|before| find_updated_crate_dir(inc, &job.crate_name, before));
-                                let sid = snapshot_incremental_session_for_dir(
-                                    &store,
-                                    inc,
-                                    &job.crate_name,
-                                    exact_dir.as_deref(),
-                                    job.unit_id,
-                                    ws_files,
-                                )
+                        let cap = configured_cap_bytes();
+                        let min_free_disk = configured_min_free_disk_bytes();
+                        let auto_gc = std::env::var_os("HSTN_AUTO_GC").is_none_or(|v| v != "0");
+                        let free_before = available_disk_bytes(&home).ok();
+                        let over_cap = store
+                            .estimated_blob_bytes()
+                            .is_some_and(|est| est > cap.saturating_add(cap / 4));
+                        let under_min_free = min_free_disk > 0
+                            && free_before.is_some_and(|free| free < min_free_disk);
+                        if auto_gc && (over_cap || under_min_free) {
+                            let _ = store.try_gc_nonblocking(cap, &[]);
+                        }
+                        let low_disk = min_free_disk > 0
+                            && available_disk_bytes(&home)
                                 .ok()
-                                .flatten();
-                                if let Some(dir_name) = exact_dir.as_deref() {
-                                    let _ = prune_incremental_crate_dir(inc, dir_name, 1);
-                                }
-                                sid
-                            })
+                                .is_some_and(|free| free < min_free_disk);
+                        if low_disk {
+                            if let Some(ref iso) = isolated_inc {
+                                let _ = fs::remove_dir_all(iso);
+                            }
+                            if forked_base.is_some() {
+                                log_event(&format!("fork-hit {}", job.crate_name));
+                            }
+                            log_event(&format!("private {} low-disk", job.crate_name));
                         } else {
-                            None
-                        };
-                        if let Some(ref iso) = isolated_inc {
-                            let _ = fs::remove_dir_all(iso);
-                        }
-                        if forked_base.is_some() {
-                            log_event(&format!("fork-hit {}", job.crate_name));
-                        }
-                        published_gen = parsed_trace
-                            .as_ref()
-                            .and_then(|trace| {
+                            let parsed_trace: Option<CompileTrace> =
+                                read_bounded_trace(&trace_file).ok();
+                            let new_session = if isolated_inc.is_none() {
+                                job.incremental_dir.as_deref().and_then(|inc| {
+                                    let trace = parsed_trace.as_ref()?;
+                                    let ws_files = extract_traced_ws_files(trace, job);
+                                    let exact_dir = before_stamps.as_ref().and_then(|before| {
+                                        find_updated_crate_dir(inc, &job.crate_name, before)
+                                    });
+                                    let sid = snapshot_incremental_session_for_dir(
+                                        &store,
+                                        inc,
+                                        &job.crate_name,
+                                        exact_dir.as_deref(),
+                                        job.unit_id,
+                                        ws_files,
+                                    )
+                                    .ok()
+                                    .flatten();
+                                    if let Some(dir_name) = exact_dir.as_deref() {
+                                        let _ = prune_incremental_crate_dir(inc, dir_name, 1);
+                                    }
+                                    sid
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(sid) = new_session
+                                && let Ok(sess) = store.load_session(sid)
+                            {
+                                for blob in [sess.depgraph, sess.qcache]
+                                    .into_iter()
+                                    .chain(sess.products.iter().copied())
+                                {
+                                    digest_cache.seed(&store.blob_path(&blob), blob);
+                                }
+                            }
+                            if let Some(ref iso) = isolated_inc {
+                                let _ = fs::remove_dir_all(iso);
+                            }
+                            if forked_base.is_some() {
+                                log_event(&format!("fork-hit {}", job.crate_name));
+                            }
+                            published_gen = parsed_trace.as_ref().and_then(|trace| {
                                 ingest_traced_compile(
                                     &store,
                                     digest_cache,
@@ -953,15 +996,20 @@ fn run_shareable(
                                 .ok()
                                 .flatten()
                             });
-                        if job.is_build_script {
-                            let _ = buildscript::install_trampoline(&build_script_exe_path(job));
-                        }
-                        if published_gen.is_some() {
-                            log_event(&format!("miss {}", job.crate_name));
-                        } else {
-                            log_event(&format!("private {} unshareable", job.crate_name));
+                            if job.is_build_script {
+                                let _ =
+                                    buildscript::install_trampoline(&build_script_exe_path(job));
+                            }
+                            if published_gen.is_some() {
+                                log_event(&format!("miss {}", job.crate_name));
+                            } else {
+                                log_event(&format!("private {} unshareable", job.crate_name));
+                            }
                         }
                     } else {
+                        if let Some(ref iso) = isolated_inc {
+                            let _ = fs::remove_dir_all(iso);
+                        }
                         log_event(&format!("private {} error", job.crate_name));
                     }
                     let _ = fs::remove_file(&trace_file);
