@@ -42,6 +42,8 @@ jobs:
             os: ubuntu-latest
           - label: linux-aarch64
             os: ubuntu-24.04-arm
+          - label: macos-aarch64
+            os: macos-latest
           - label: windows-x86_64
             os: windows-latest
           - label: windows-aarch64
@@ -64,7 +66,7 @@ jobs:
 
   macos-release:
     name: macOS Universal, Debug Matrix & Release Leak Check
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -100,6 +102,8 @@ jobs:
             os: ubuntu-latest
           - label: linux-aarch64
             os: ubuntu-24.04-arm
+          - label: macos-aarch64
+            os: macos-latest
           - label: windows-x86_64
             os: windows-latest
           - label: windows-aarch64
