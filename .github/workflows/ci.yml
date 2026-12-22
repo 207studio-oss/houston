@@ -42,8 +42,6 @@ jobs:
             os: ubuntu-latest
           - label: linux-aarch64
             os: ubuntu-24.04-arm
-          - label: macos-aarch64
-            os: macos-latest
           - label: windows-x86_64
             os: windows-latest
           - label: windows-aarch64
