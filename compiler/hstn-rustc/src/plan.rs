@@ -1113,6 +1113,8 @@ pub fn prepare_compile_args(
         out.push(format!("threads={tail_threads}"));
     }
     if job.use_fast_linker {
+        out.push("-Z".to_string());
+        out.push("unstable-options".to_string());
         out.push("-C".to_string());
         out.push("linker-features=+lld".to_string());
     }
