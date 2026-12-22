@@ -35,6 +35,8 @@ use plan::{
 use trace::{CompileTrace, MAX_TRACE_BYTES, decode_trace};
 
 const INTERNAL_TRACE_ENV: &str = "HSTN_INTERNAL_TRACE";
+const INTERNAL_ARGS_FILE_ENV: &str = "HSTN_INTERNAL_ARGS_FILE";
+const INLINE_DRIVER_ARGS_LIMIT: usize = 8 * 1024;
 const INLINE_RMETA_SCAN_CAP: u64 = 16 * 1024 * 1024;
 
 fn hstn_home() -> PathBuf {
@@ -122,6 +124,49 @@ fn log_event(line: &str) {
     }
 }
 
+struct DriverArgsFile(Option<PathBuf>);
+
+impl Drop for DriverArgsFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn estimated_cmdline_len(args: &[String]) -> usize {
+    args.iter().map(|a| a.len().saturating_add(4)).sum()
+}
+
+fn attach_driver_args_with_limit(
+    cmd: &mut Command,
+    full_args: &[String],
+    staging_dir: &Path,
+    inline_limit: usize,
+) -> io::Result<DriverArgsFile> {
+    let tail = full_args.get(1..).unwrap_or(&[]);
+    if estimated_cmdline_len(tail) <= inline_limit {
+        cmd.env_remove(INTERNAL_ARGS_FILE_ENV);
+        cmd.args(tail);
+        return Ok(DriverArgsFile(None));
+    }
+    fs::create_dir_all(staging_dir)?;
+    let path = unique_staging_path(staging_dir);
+    let encoded = trace::encode_args(full_args)?;
+    fs::write(&path, encoded)?;
+    cmd.env(INTERNAL_ARGS_FILE_ENV, &path);
+    Ok(DriverArgsFile(Some(path)))
+}
+
+fn attach_driver_args(cmd: &mut Command, full_args: &[String]) -> io::Result<DriverArgsFile> {
+    attach_driver_args_with_limit(
+        cmd,
+        full_args,
+        &hstn_home().join("leases"),
+        INLINE_DRIVER_ARGS_LIMIT,
+    )
+}
+
 fn driver_command(driver: &Path, sysroot: &Path) -> io::Result<Command> {
     let mut cmd = Command::new(driver);
     configure_driver_environment(&mut cmd, sysroot)?;
@@ -137,7 +182,11 @@ fn run_driver_passthrough(effective_args: &[String], sysroot: &Path) -> ExitCode
         eprintln!("hstn-rustc: failed to configure driver environment");
         return ExitCode::FAILURE;
     };
-    match cmd.args(&effective_args[1..]).status() {
+    let Ok(_args_file) = attach_driver_args(&mut cmd, effective_args) else {
+        eprintln!("hstn-rustc: failed to stage driver arguments");
+        return ExitCode::FAILURE;
+    };
+    match cmd.status() {
         Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
         Err(err) => {
             eprintln!("hstn-rustc: failed to launch hstn-rustc-driver: {err}");
@@ -204,9 +253,11 @@ fn run_cached_probe(effective_args: &[String], bundle: Digest, sysroot: &Path) -
         eprintln!("hstn-rustc: failed to configure driver environment");
         return ExitCode::FAILURE;
     };
-    cmd.args(&effective_args[1..])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let Ok(_args_file) = attach_driver_args(&mut cmd, effective_args) else {
+        eprintln!("hstn-rustc: failed to stage driver arguments");
+        return ExitCode::FAILURE;
+    };
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -250,7 +301,10 @@ fn run_driver_with_stdin(
         eprintln!("hstn-rustc: failed to configure driver environment");
         return ExitCode::FAILURE;
     };
-    cmd.args(&effective_args[1..]);
+    let Ok(_args_file) = attach_driver_args(&mut cmd, effective_args) else {
+        eprintln!("hstn-rustc: failed to stage driver arguments");
+        return ExitCode::FAILURE;
+    };
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -698,8 +752,9 @@ fn spawn_driver_traced(
     trace_file: &Path,
 ) -> io::Result<(ExitCode, Vec<u8>, Vec<u8>, u64)> {
     let driver = driver_executable()?;
-    let mut child = driver_command(&driver, sysroot)?
-        .args(&args[1..])
+    let mut cmd = driver_command(&driver, sysroot)?;
+    let _args_file = attach_driver_args(&mut cmd, args)?;
+    let mut child = cmd
         .env(INTERNAL_TRACE_ENV, trace_file)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1126,6 +1181,45 @@ mod tests {
         assert_eq!(decoded, sample);
         assert!(trace::decode_trace(&encoded[..encoded.len() - 1]).is_err());
         assert!(trace::decode_trace(b"BADMAGIC").is_err());
+    }
+
+    #[test]
+    fn args_binary_codec_round_trips_and_rejects_truncation() {
+        let sample = vec![
+            "hstn-rustc-driver".to_string(),
+            "--crate-name".to_string(),
+            "demo".to_string(),
+            "--cfg".to_string(),
+            "feature=\"test-support\"".to_string(),
+        ];
+        let encoded = trace::encode_args(&sample).unwrap();
+        let decoded = trace::decode_args(&encoded).unwrap();
+        assert_eq!(decoded, sample);
+        assert!(trace::decode_args(&encoded[..encoded.len() - 1]).is_err());
+        assert!(trace::decode_args(b"BADMAGIC").is_err());
+    }
+
+    #[test]
+    fn attach_driver_args_spills_large_command_lines_and_cleans_up_on_drop() {
+        let dir = std::env::temp_dir().join(format!("hstn-args-spill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut args = vec!["hstn-rustc-driver".to_string()];
+        for i in 0..64 {
+            args.push("--cfg".to_string());
+            args.push(format!("hstn_pad_{i:04}"));
+        }
+
+        let mut cmd = Command::new("hstn-rustc-driver");
+        let guard = attach_driver_args_with_limit(&mut cmd, &args, &dir, 128).unwrap();
+        let staged_path = guard.0.clone().expect("expected staged args file");
+        assert!(staged_path.is_file());
+        let decoded = trace::decode_args(&fs::read(&staged_path).unwrap()).unwrap();
+        assert_eq!(decoded, args);
+        assert_eq!(cmd.get_args().count(), 0);
+
+        drop(guard);
+        assert!(!staged_path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

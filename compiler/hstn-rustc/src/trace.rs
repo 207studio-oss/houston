@@ -5,10 +5,14 @@ use hstn_core::Digest;
 use hstn_sys::{os_bytes_to_path, path_to_os_bytes};
 
 const TRACE_MAGIC: &[u8; 8] = b"HSTNTR01";
+#[allow(dead_code)]
+const ARGS_MAGIC: &[u8; 8] = b"HSTNAR01";
 const MAX_ENTRIES: usize = 512_000;
 const MAX_ITEM_LEN: usize = 1024 * 1024;
 #[allow(dead_code)]
 pub const MAX_TRACE_BYTES: u64 = 64 * 1024 * 1024;
+#[allow(dead_code)]
+pub const MAX_ARGS_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompileTrace {
@@ -210,4 +214,59 @@ pub fn decode_trace(bytes: &[u8]) -> io::Result<CompileTrace> {
         envs,
         outputs,
     })
+}
+
+#[allow(dead_code)]
+pub fn encode_args(args: &[String]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(args.iter().map(|a| a.len() + 4).sum::<usize>() + 12);
+    out.extend_from_slice(ARGS_MAGIC);
+    push_u32(&mut out, args.len())?;
+    for arg in args {
+        push_bytes(&mut out, arg.as_bytes())?;
+    }
+    if out.len() as u64 > MAX_ARGS_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "encoded args exceed size limit",
+        ));
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn decode_args(bytes: &[u8]) -> io::Result<Vec<String>> {
+    if bytes.len() as u64 > MAX_ARGS_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "args file exceeds size limit",
+        ));
+    }
+    let mut cur = Cursor { buf: bytes, pos: 0 };
+    if cur.take(8)? != ARGS_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad args magic",
+        ));
+    }
+    let count = cur.u32()? as usize;
+    if count > MAX_ENTRIES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many args",
+        ));
+    }
+    let mut args = Vec::with_capacity(count);
+    for _ in 0..count {
+        let s = std::str::from_utf8(cur.bytes()?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 arg"))?
+            .to_string();
+        args.push(s);
+    }
+    if cur.pos != bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing bytes in args",
+        ));
+    }
+    Ok(args)
 }

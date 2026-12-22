@@ -15,10 +15,31 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const INTERNAL_TRACE_ENV: &str = "HSTN_INTERNAL_TRACE";
+const INTERNAL_ARGS_FILE_ENV: &str = "HSTN_INTERNAL_ARGS_FILE";
+
+fn load_driver_args() -> Result<Vec<String>, ExitCode> {
+    if let Some(args_path) = std::env::var_os(INTERNAL_ARGS_FILE_ENV)
+        && !args_path.is_empty()
+    {
+        let bytes = std::fs::read(&args_path).map_err(|err| {
+            eprintln!("hstn-rustc-driver: failed to read args file: {err}");
+            ExitCode::FAILURE
+        })?;
+        let decoded = trace::decode_args(&bytes).map_err(|err| {
+            eprintln!("hstn-rustc-driver: failed to decode args file: {err}");
+            ExitCode::FAILURE
+        })?;
+        return Ok(decoded);
+    }
+    Ok(std::env::args().collect())
+}
 
 fn main() -> ExitCode {
     rustc_driver::install_ice_hook("hstn-rustc-driver", |_| ());
-    let args: Vec<String> = std::env::args().collect();
+    let args = match load_driver_args() {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
     if let Some(trace_path) = std::env::var_os(INTERNAL_TRACE_ENV)
         && !trace_path.is_empty()
     {
