@@ -5,7 +5,7 @@ inputs:
   version:
     description: Release tag of 207studio-oss/houston to install (or 'latest')
     required: false
-    default: v0.4.3
+    default: v0.4.4
   cache-key:
     description: Optional cache key suffix to isolate or group jobs
     required: false
