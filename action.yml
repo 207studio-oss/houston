@@ -128,9 +128,10 @@ runs:
           exit 1
         fi
         if command -v sha256sum >/dev/null 2>&1; then
-          actual="$(sha256sum "${tmp}/${asset}" | awk '{ print $1 }')"
+          actual="$(sha256sum "${tmp}/${asset}" | awk '{ print $1 }' | tr -d '\r')"
+          actual="${actual#\\}"
         else
-          actual="$(shasum -a 256 "${tmp}/${asset}" | awk '{ print $1 }')"
+          actual="$(shasum -a 256 "${tmp}/${asset}" | awk '{ print $1 }' | tr -d '\r')"
         fi
         if [[ "${actual}" != "${expected}" ]]; then
           echo "::error::SHA256 mismatch for ${asset}: expected ${expected}, got ${actual}" >&2
@@ -222,7 +223,7 @@ runs:
 
     - name: Restore and save Houston CAS cache
       if: inputs.cache == 'true' && inputs.save-cache == 'true'
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cache/hstn
@@ -235,7 +236,7 @@ runs:
 
     - name: Restore Houston CAS cache (read-only)
       if: inputs.cache == 'true' && inputs.save-cache != 'true'
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: |
           ~/.cache/hstn

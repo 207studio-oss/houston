@@ -98,14 +98,14 @@ cargo run --manifest-path tests/compat/Cargo.toml --release --bin hstn_bench -- 
 ### Option 1: GitHub Actions (Recommended for CI)
 
 ```yaml
-- uses: 207studio-oss/houston@v0.4.1
+- uses: 207studio-oss/houston@v1
   with:
     cache-key: ci
     cap: 4G
 - run: hstn cargo test --workspace --locked
 ```
 
-Installs SHA256-verified prebuilt binaries for all 6 GitHub-hosted runner platforms (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`, `windows-aarch64`), aligns the exact pinned nightly sysroot side-by-side without replacing `stable` (`clippy`/`fmt`), and caches `HSTN_HOME` via `actions/cache@v4`.
+Installs SHA256-verified prebuilt binaries for all 6 GitHub-hosted runner platforms (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`, `windows-aarch64`), aligns the exact pinned nightly sysroot side-by-side without replacing `stable` (`clippy`/`fmt`), and caches `HSTN_HOME` via `actions/cache@v6`.
 
 ### Option 2: Prebuilt 6-Host Releases
 
