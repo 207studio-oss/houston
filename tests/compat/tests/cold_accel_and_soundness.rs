@@ -318,3 +318,35 @@ fn opt_in_cranelift_backend_isolates_cache_from_llvm() {
     let verify = h.run_hstn_cli(&proj, &["verify"], &[]);
     assert!(verify.success, "{}", verify.stderr);
 }
+
+#[test]
+fn fast_linker_links_and_reuses_cleanly() {
+    let h = CompatHarness::new("cold-fast-linker");
+    let files = &[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fl_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/main.rs", "fn main() { println!(\"fast-linker-ok\"); }\n"),
+    ];
+    let a = h.write_project("a", files);
+    let b = h.write_project("b", files);
+    let ta = h.root.join("ta");
+    let tb = h.root.join("tb");
+
+    let ra = h.run_cargo_hstn(&a, &ta, &["build"], &[("HSTN_FAST_LINKER", "1")]);
+    assert!(ra.success, "fast-linker cold build failed: {}", ra.stderr);
+    assert_eq!(
+        h.run_exe(&exe_path(&ta, "debug", "fl_demo"), &[]).stdout,
+        "fast-linker-ok\n"
+    );
+
+    h.clear_run_log();
+    let rb = h.run_cargo_hstn(&b, &tb, &["build"], &[("HSTN_FAST_LINKER", "1")]);
+    assert!(rb.success, "fast-linker warm build failed: {}", rb.stderr);
+    assert_eq!(
+        h.run_exe(&exe_path(&tb, "debug", "fl_demo"), &[]).stdout,
+        "fast-linker-ok\n"
+    );
+    assert_eq!(count_events(&h.read_run_log(), "fl_demo"), (1, 0, 0));
+}
