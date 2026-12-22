@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use hstn_compat::{CompatHarness, count_events, exe_path, extract_error_codes};
+use hstn_compat::{CompatHarness, RunEvent, count_events, exe_path, extract_error_codes};
 
 #[test]
 fn source_file_mutation_invalidates_replay() {
@@ -185,4 +185,66 @@ fn corrupt_cas_blob_is_detected_by_verify_and_never_replayed() {
         h.run_exe(&exe_path(&target, "debug", "mut_corrupt"), &[]).stdout,
         "intact\n"
     );
+}
+
+#[test]
+fn low_disk_guard_skips_cas_ingest_without_failing_build() {
+    let h = CompatHarness::new("low-disk-guard");
+    let proj = h.write_project(
+        "d",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"low_disk_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/main.rs", "fn main() { println!(\"disk-safe\"); }\n"),
+        ],
+    );
+    let target = h.root.join("target");
+
+    let r1 = h.run_cargo_hstn(
+        &proj,
+        &target,
+        &["build"],
+        &[("HSTN_MIN_FREE_DISK", "1000000G")],
+    );
+    assert!(r1.success, "{}", r1.stderr);
+    assert_eq!(
+        h.run_exe(&exe_path(&target, "debug", "low_disk_demo"), &[]).stdout,
+        "disk-safe\n"
+    );
+    let events = h.read_run_log();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            RunEvent::Private { crate_name, reason }
+                if crate_name == "low_disk_demo" && reason == "low-disk"
+        )),
+        "expected private low-disk event: {events:?}"
+    );
+    let du1 = h.run_hstn_cli(&proj, &["du"], &[]);
+    assert!(du1.success, "{}", du1.stderr);
+    assert!(du1.stdout.contains("0 blobs"), "{}", du1.stdout);
+
+    fs::remove_dir_all(&target).unwrap();
+    h.clear_run_log();
+    let r2 = h.run_cargo_hstn(
+        &proj,
+        &target,
+        &["build"],
+        &[("HSTN_MIN_FREE_DISK", "0")],
+    );
+    assert!(r2.success, "{}", r2.stderr);
+    assert_eq!(count_events(&h.read_run_log(), "low_disk_demo"), (0, 1, 0));
+
+    fs::remove_dir_all(&target).unwrap();
+    h.clear_run_log();
+    let r3 = h.run_cargo_hstn(
+        &proj,
+        &target,
+        &["build"],
+        &[("HSTN_MIN_FREE_DISK", "0")],
+    );
+    assert!(r3.success, "{}", r3.stderr);
+    assert_eq!(count_events(&h.read_run_log(), "low_disk_demo"), (1, 0, 0));
 }
