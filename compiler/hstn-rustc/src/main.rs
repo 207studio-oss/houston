@@ -16,8 +16,9 @@ use hstn_core::{
 };
 use hstn_runtime::{
     CasStore, DigestCache, FsOracle, LeaseTable, RemoteCas, RssStore, SingleflightOutcome,
-    enter_singleflight_with_remote, hydrate_best_fork_session, live_host_budget,
-    prune_incremental_sessions, snapshot_incremental_session,
+    enter_singleflight_with_remote, find_updated_crate_dir, has_active_unit_lock,
+    hydrate_best_fork_session, live_host_budget, prune_incremental_crate_dir,
+    snapshot_crate_dir_stamps, snapshot_incremental_session_for_dir,
 };
 use hstn_sys::{
     configure_driver_environment, file_stamp, install_new_inode_atomic, is_executable_file,
@@ -755,6 +756,32 @@ fn choose_tail_threads(job: &ParsedJob, table: Option<&LeaseTable>) -> usize {
     }
 }
 
+fn rewrite_incremental_arg(args: &[String], isolated_dir: &Path) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-C"
+            && args
+                .get(i + 1)
+                .is_some_and(|v| v.starts_with("incremental="))
+        {
+            out.push("-C".to_string());
+            out.push(format!("incremental={}", isolated_dir.display()));
+            i += 2;
+            continue;
+        }
+        if a.starts_with("-Cincremental=") {
+            out.push(format!("-Cincremental={}", isolated_dir.display()));
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
 fn run_shareable(
     job: &ParsedJob,
     effective_args: &[String],
@@ -782,11 +809,36 @@ fn run_shareable(
             run_driver_passthrough(effective_args, sysroot)
         }
         Ok(SingleflightOutcome::Produce(producer_guard)) => {
-            let forked_base = job.incremental_dir.as_deref().and_then(|inc| {
-                hydrate_best_fork_session(&store, inc, job.unit_id, &job.bindings)
-                    .ok()
-                    .flatten()
+            let isolated_inc: Option<PathBuf> = job.incremental_dir.as_deref().and_then(|inc| {
+                if has_active_unit_lock(&store, inc, job.unit_id) {
+                    let tag = job.extra_filename.trim_start_matches('-');
+                    let dir = inc.join(format!(
+                        ".hstn-iso-{}-{}",
+                        std::process::id(),
+                        if tag.is_empty() { "slot" } else { tag }
+                    ));
+                    fs::create_dir_all(&dir).ok()?;
+                    Some(dir)
+                } else {
+                    None
+                }
             });
+            let before_stamps = if isolated_inc.is_none() {
+                job.incremental_dir
+                    .as_deref()
+                    .map(|inc| snapshot_crate_dir_stamps(inc, &job.crate_name))
+            } else {
+                None
+            };
+            let forked_base = if isolated_inc.is_none() {
+                job.incremental_dir.as_deref().and_then(|inc| {
+                    hydrate_best_fork_session(&store, inc, job.unit_id, &job.bindings)
+                        .ok()
+                        .flatten()
+                })
+            } else {
+                None
+            };
             let phase = if job.is_linked {
                 Phase::Link
             } else {
@@ -839,7 +891,10 @@ fn run_shareable(
                 .and_then(|v| v.into_string().ok())
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "/hstn-root-ws".to_string());
-            let compile_args = prepare_compile_args(effective_args, job, &ws_virt, tail_threads);
+            let mut compile_args = prepare_compile_args(effective_args, job, &ws_virt, tail_threads);
+            if let Some(ref iso) = isolated_inc {
+                compile_args = rewrite_incremental_arg(&compile_args, iso);
+            }
             let result = spawn_driver_traced(&compile_args, sysroot, &trace_file);
             drop(lease_guard);
 
@@ -852,21 +907,34 @@ fn run_shareable(
                         }
                         let parsed_trace: Option<CompileTrace> =
                             read_bounded_trace(&trace_file).ok();
-                        let new_session = job.incremental_dir.as_deref().and_then(|inc| {
-                            let trace = parsed_trace.as_ref()?;
-                            let ws_files = extract_traced_ws_files(trace, job);
-                            let sid = snapshot_incremental_session(
-                                &store,
-                                inc,
-                                &job.crate_name,
-                                job.unit_id,
-                                ws_files,
-                            )
-                            .ok()
-                            .flatten();
-                            let _ = prune_incremental_sessions(inc, &job.crate_name, 1);
-                            sid
-                        });
+                        let new_session = if isolated_inc.is_none() {
+                            job.incremental_dir.as_deref().and_then(|inc| {
+                                let trace = parsed_trace.as_ref()?;
+                                let ws_files = extract_traced_ws_files(trace, job);
+                                let exact_dir = before_stamps
+                                    .as_ref()
+                                    .and_then(|before| find_updated_crate_dir(inc, &job.crate_name, before));
+                                let sid = snapshot_incremental_session_for_dir(
+                                    &store,
+                                    inc,
+                                    &job.crate_name,
+                                    exact_dir.as_deref(),
+                                    job.unit_id,
+                                    ws_files,
+                                )
+                                .ok()
+                                .flatten();
+                                if let Some(dir_name) = exact_dir.as_deref() {
+                                    let _ = prune_incremental_crate_dir(inc, dir_name, 1);
+                                }
+                                sid
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(ref iso) = isolated_inc {
+                            let _ = fs::remove_dir_all(iso);
+                        }
                         if forked_base.is_some() {
                             log_event(&format!("fork-hit {}", job.crate_name));
                         }
@@ -904,6 +972,9 @@ fn run_shareable(
                     code
                 }
                 Err(err) => {
+                    if let Some(ref iso) = isolated_inc {
+                        let _ = fs::remove_dir_all(iso);
+                    }
                     let _ = fs::remove_file(&trace_file);
                     eprintln!("hstn-rustc: driver compile spawn failed: {err}");
                     ExitCode::FAILURE
