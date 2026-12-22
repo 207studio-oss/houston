@@ -42,8 +42,6 @@ jobs:
             os: ubuntu-latest
           - label: linux-aarch64
             os: ubuntu-24.04-arm
-          - label: macos-aarch64
-            os: macos-15
           - label: windows-x86_64
             os: windows-latest
           - label: windows-aarch64
@@ -65,23 +63,30 @@ jobs:
           cargo clippy --manifest-path tests/compat/Cargo.toml --all-targets --locked -- -D warnings
 
   macos-release:
-    name: macOS Debug Matrix & Release Leak Check (debug=${{ matrix.debug_mode }})
+    name: macOS Universal, Debug Matrix & Release Leak Check
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        debug_mode: ["0", "line-tables-only"]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Run workspace tests
+      - name: Test and lint workspace and compat crates (debug=0)
+        shell: bash
         env:
-          CARGO_PROFILE_DEV_DEBUG: ${{ matrix.debug_mode }}
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --manifest-path tests/compat/Cargo.toml --lib --locked
+          cargo test --manifest-path tests/compat/Cargo.toml --tests --no-run --locked
+          cargo build --manifest-path tests/compat/Cargo.toml --bin hstn_bench --locked
+          cargo clippy --manifest-path tests/compat/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Run workspace tests (debug=line-tables-only)
+        env:
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: cargo test --workspace --locked
       - name: Release build and binary leak check
-        if: matrix.debug_mode == '0'
         run: sh release/build.sh
 
   compiler-driver:
@@ -95,8 +100,6 @@ jobs:
             os: ubuntu-latest
           - label: linux-aarch64
             os: ubuntu-24.04-arm
-          - label: macos-aarch64
-            os: macos-15
           - label: windows-x86_64
             os: windows-latest
           - label: windows-aarch64
