@@ -173,6 +173,7 @@ pub fn classify(
     let mut has_explicit_remap_scope = false;
     let mut has_explicit_threads = false;
     let mut has_explicit_linker_override = false;
+    let mut has_explicit_target = false;
     let mut extern_pairs: Vec<(String, PathBuf)> = Vec::new();
     let mut input_paths: Vec<PathBuf> = Vec::new();
 
@@ -227,6 +228,7 @@ pub fn classify(
             explicit_output = Some(PathBuf::from(v));
         } else if let Some(v) = flag_value(compiler_args, &mut i, "--target") {
             target_triple = v.to_string();
+            has_explicit_target = true;
         } else if flag_value(compiler_args, &mut i, "--remap-path-scope").is_some() {
             has_explicit_remap_scope = true;
         } else if flag_value(compiler_args, &mut i, "--jobs-frontend").is_some() {
@@ -269,6 +271,9 @@ pub fn classify(
                 }
                 "linker-flavor" if !val.is_empty() => {
                     linker_flavor = Some(val.to_string());
+                    has_explicit_linker_override = true;
+                }
+                "linker-features" => {
                     has_explicit_linker_override = true;
                 }
                 "link-arg" if !val.is_empty() => {
@@ -487,6 +492,7 @@ pub fn classify(
     let want_fast_linker = std::env::var_os("HSTN_FAST_LINKER").is_some_and(|v| v == "1");
     let use_fast_linker = is_linked
         && want_fast_linker
+        && !has_explicit_target
         && !has_explicit_linker_override
         && matches!(profile.object_format, ObjectFormat::Elf | ObjectFormat::Coff);
 
@@ -1107,7 +1113,7 @@ pub fn prepare_compile_args(
         out.push(format!("threads={tail_threads}"));
     }
     if job.use_fast_linker {
-        out.push("-Z".to_string());
+        out.push("-C".to_string());
         out.push("linker-features=+lld".to_string());
     }
     if job.is_proc_macro && host_profile().object_format == ObjectFormat::MachO {
