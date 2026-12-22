@@ -13,6 +13,15 @@ use serde_json::{Value, json};
 use crate::oracle::RootBindings;
 use crate::store::{CasStore, hash_file_streaming};
 
+const DEFAULT_MAX_UNIT_SESSIONS: usize = 3;
+
+fn configured_max_unit_sessions() -> usize {
+    std::env::var("HSTN_MAX_UNIT_SESSIONS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_UNIT_SESSIONS)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionForkRecord {
     pub id: SessionId,
@@ -23,6 +32,94 @@ pub struct SessionForkRecord {
     pub session_files: BTreeMap<String, Digest>,
 }
 
+pub fn crate_dir_has_active_lock(crate_dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(crate_dir) else {
+        return false;
+    };
+    rd.filter_map(Result::ok).any(|e| {
+        let p = e.path();
+        p.extension().and_then(|ext| ext.to_str()) == Some("lock")
+            && FileLock::is_held_by_other(&p)
+    })
+}
+
+pub fn has_active_unit_lock(store: &CasStore, inc_dir: &Path, unit: UnitId) -> bool {
+    load_fork_records(store, unit)
+        .iter()
+        .any(|rec| crate_dir_has_active_lock(&inc_dir.join(&rec.crate_dir_name)))
+}
+
+pub fn snapshot_crate_dir_stamps(
+    inc_dir: &Path,
+    crate_name: &str,
+) -> BTreeMap<String, (SystemTime, String)> {
+    let prefix = format!("{crate_name}-");
+    let mut out = BTreeMap::new();
+    let Ok(rd) = fs::read_dir(inc_dir) else {
+        return out;
+    };
+    for entry in rd.filter_map(Result::ok) {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(String::from) else {
+            continue;
+        };
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        if let Some((mtime, stem, _)) = newest_session_in_crate_dir(&entry.path()) {
+            out.insert(name, (mtime, stem));
+        }
+    }
+    out
+}
+
+pub fn find_updated_crate_dir(
+    inc_dir: &Path,
+    crate_name: &str,
+    before: &BTreeMap<String, (SystemTime, String)>,
+) -> Option<String> {
+    let prefix = format!("{crate_name}-");
+    let rd = fs::read_dir(inc_dir).ok()?;
+    let mut best: Option<(SystemTime, String, String)> = None;
+    for entry in rd.filter_map(Result::ok) {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(String::from) else {
+            continue;
+        };
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        if crate_dir_has_active_lock(&path) {
+            continue;
+        }
+        let Some((mtime, stem, _)) = newest_session_in_crate_dir(&path) else {
+            continue;
+        };
+        let changed = match before.get(&name) {
+            None => true,
+            Some((prev_mtime, prev_stem)) => mtime > *prev_mtime || stem != *prev_stem,
+        };
+        if !changed {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((best_time, best_stem, _)) => {
+                mtime > *best_time || (mtime == *best_time && stem > *best_stem)
+            }
+        };
+        if replace {
+            best = Some((mtime, stem, name));
+        }
+    }
+    best.map(|(_, _, name)| name)
+}
+
 pub fn snapshot_incremental_session(
     store: &CasStore,
     inc_dir: &Path,
@@ -30,9 +127,20 @@ pub fn snapshot_incremental_session(
     unit: UnitId,
     files: BTreeMap<RPath, Digest>,
 ) -> io::Result<Option<SessionId>> {
+    snapshot_incremental_session_for_dir(store, inc_dir, crate_name, None, unit, files)
+}
+
+pub fn snapshot_incremental_session_for_dir(
+    store: &CasStore,
+    inc_dir: &Path,
+    crate_name: &str,
+    target_crate_dir: Option<&str>,
+    unit: UnitId,
+    files: BTreeMap<RPath, Digest>,
+) -> io::Result<Option<SessionId>> {
     let _gc_lease = store.shared_gc_lease()?;
     let Some((crate_dir_name, session_stem, session_dir)) =
-        find_newest_committed_session(inc_dir, crate_name)
+        find_newest_committed_session_in(inc_dir, crate_name, target_crate_dir)
     else {
         return Ok(None);
     };
@@ -83,6 +191,7 @@ pub fn snapshot_incremental_session(
         session_files,
     };
     write_fork_record(store, &record)?;
+    let _ = prune_unit_fork_records(store, unit, configured_max_unit_sessions());
     Ok(Some(id))
 }
 
@@ -99,7 +208,8 @@ pub fn hydrate_best_fork_session(
     }
 
     for rec in &records {
-        if crate_dir_has_committed_session(&inc_dir.join(&rec.crate_dir_name)) {
+        let dir = inc_dir.join(&rec.crate_dir_name);
+        if crate_dir_has_active_lock(&dir) || crate_dir_has_committed_session(&dir) {
             return Ok(None);
         }
     }
@@ -146,6 +256,9 @@ pub fn hydrate_best_fork_session(
     };
 
     let crate_dir = inc_dir.join(&chosen.crate_dir_name);
+    if crate_dir_has_active_lock(&crate_dir) {
+        return Ok(None);
+    }
     let session_dir = crate_dir.join(format!("{}-final", chosen.session_stem));
     fs::create_dir_all(&session_dir)?;
 
@@ -171,7 +284,8 @@ pub fn hydrate_fork_session_with_files(
         return Ok(None);
     }
     for rec in &records {
-        if crate_dir_has_committed_session(&inc_dir.join(&rec.crate_dir_name)) {
+        let dir = inc_dir.join(&rec.crate_dir_name);
+        if crate_dir_has_active_lock(&dir) || crate_dir_has_committed_session(&dir) {
             return Ok(None);
         }
     }
@@ -198,6 +312,9 @@ pub fn hydrate_fork_session_with_files(
     };
 
     let crate_dir = inc_dir.join(&chosen.crate_dir_name);
+    if crate_dir_has_active_lock(&crate_dir) {
+        return Ok(None);
+    }
     let session_dir = crate_dir.join(format!("{}-final", chosen.session_stem));
     fs::create_dir_all(&session_dir)?;
     for (name, digest) in &chosen.session_files {
@@ -205,6 +322,10 @@ pub fn hydrate_fork_session_with_files(
     }
     write_atomic(&crate_dir.join(format!("{}.lock", chosen.session_stem)), b"")?;
     Ok(Some(chosen.id))
+}
+
+pub fn prune_incremental_crate_dir(inc_dir: &Path, crate_dir_name: &str, keep: usize) -> usize {
+    prune_crate_dir(&inc_dir.join(crate_dir_name), keep)
 }
 
 pub fn prune_incremental_sessions(inc_dir: &Path, crate_name: &str, keep: usize) -> usize {
@@ -230,6 +351,9 @@ pub fn prune_incremental_sessions(inc_dir: &Path, crate_name: &str, keep: usize)
 }
 
 fn prune_crate_dir(crate_dir: &Path, keep: usize) -> usize {
+    if crate_dir_has_active_lock(crate_dir) {
+        return 0;
+    }
     let Ok(rd) = fs::read_dir(crate_dir) else {
         return 0;
     };
@@ -290,10 +414,56 @@ fn crate_dir_has_committed_session(crate_dir: &Path) -> bool {
     })
 }
 
-fn find_newest_committed_session(
+fn newest_session_in_crate_dir(crate_dir: &Path) -> Option<(SystemTime, String, PathBuf)> {
+    let sessions = fs::read_dir(crate_dir).ok()?;
+    let mut best: Option<(SystemTime, String, PathBuf)> = None;
+    for sess_entry in sessions.filter_map(Result::ok) {
+        if !sess_entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Some(sess_name) = sess_entry.file_name().to_str().map(String::from) else {
+            continue;
+        };
+        let Some(stem) = sess_name.strip_suffix("-final") else {
+            continue;
+        };
+        if !stem.starts_with("s-") {
+            continue;
+        }
+        let dg = sess_entry.path().join("dep-graph.bin");
+        if !dg.is_file() {
+            continue;
+        }
+        let mtime = dg
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let replace = match &best {
+            None => true,
+            Some((best_time, best_stem, _)) => {
+                mtime > *best_time || (mtime == *best_time && stem > best_stem.as_str())
+            }
+        };
+        if replace {
+            best = Some((mtime, stem.to_string(), sess_entry.path()));
+        }
+    }
+    best
+}
+
+fn find_newest_committed_session_in(
     inc_dir: &Path,
     crate_name: &str,
+    target_crate_dir: Option<&str>,
 ) -> Option<(String, String, PathBuf)> {
+    if let Some(exact) = target_crate_dir {
+        let dir = inc_dir.join(exact);
+        if !dir.is_dir() || crate_dir_has_active_lock(&dir) {
+            return None;
+        }
+        let (_, stem, path) = newest_session_in_crate_dir(&dir)?;
+        return Some((exact.to_string(), stem, path));
+    }
     let prefix = format!("{crate_name}-");
     let rd = fs::read_dir(inc_dir).ok()?;
     let mut best: Option<(SystemTime, String, String, PathBuf)> = None;
@@ -305,42 +475,57 @@ fn find_newest_committed_session(
         if !crate_dir_name.starts_with(&prefix) {
             continue;
         }
-        let Ok(sessions) = fs::read_dir(crate_entry.path()) else {
+        let crate_path = crate_entry.path();
+        if crate_dir_has_active_lock(&crate_path) {
+            continue;
+        }
+        let Some((mtime, stem, sess_path)) = newest_session_in_crate_dir(&crate_path) else {
             continue;
         };
-        for sess_entry in sessions.filter_map(Result::ok) {
-            if !sess_entry.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
+        let replace = match &best {
+            None => true,
+            Some((best_time, _, best_stem, _)) => {
+                mtime > *best_time || (mtime == *best_time && stem > *best_stem)
             }
-            let Some(sess_name) = sess_entry.file_name().to_str().map(String::from) else {
-                continue;
-            };
-            let Some(stem) = sess_name.strip_suffix("-final") else {
-                continue;
-            };
-            if !stem.starts_with("s-") {
-                continue;
-            }
-            let dg = sess_entry.path().join("dep-graph.bin");
-            if !dg.is_file() {
-                continue;
-            }
-            let mtime = dg
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            let replace = match &best {
-                None => true,
-                Some((best_time, _, best_stem, _)) => {
-                    mtime > *best_time || (mtime == *best_time && stem > best_stem.as_str())
-                }
-            };
-            if replace {
-                best = Some((mtime, crate_dir_name.clone(), stem.to_string(), sess_entry.path()));
-            }
+        };
+        if replace {
+            best = Some((mtime, crate_dir_name, stem, sess_path));
         }
     }
     best.map(|(_, dir, stem, path)| (dir, stem, path))
+}
+
+pub fn prune_unit_fork_records(store: &CasStore, unit: UnitId, keep: usize) -> usize {
+    let dir = fork_index_dir(store, unit);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut entries: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    for entry in rd.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(String::from) else {
+            continue;
+        };
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        entries.push((mtime, stem, path));
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut removed = 0usize;
+    for (_, stem, path) in entries.into_iter().skip(keep) {
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+            if let Ok(digest) = Digest::from_hex(&stem) {
+                store.remove_session_file(SessionId(digest));
+            }
+        }
+    }
+    removed
 }
 
 fn fork_index_dir(store: &CasStore, unit: UnitId) -> PathBuf {

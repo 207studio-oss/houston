@@ -13,8 +13,10 @@ pub use oracle::{FsOracle, RootBindings, hash_tree};
 pub use remote::{RemoteCas, RemoteConfig, RemoteEndpoint, RemoteHealth};
 pub use server::{CasServerConfig, RunningCasServer, serve_cas_blocking, spawn_cas_server};
 pub use session::{
-    SessionForkRecord, hydrate_best_fork_session, hydrate_fork_session_with_files,
-    prune_incremental_sessions, snapshot_incremental_session,
+    SessionForkRecord, crate_dir_has_active_lock, find_updated_crate_dir, has_active_unit_lock,
+    hydrate_best_fork_session, hydrate_fork_session_with_files, prune_incremental_crate_dir,
+    prune_incremental_sessions, prune_unit_fork_records, snapshot_crate_dir_stamps,
+    snapshot_incremental_session, snapshot_incremental_session_for_dir,
 };
 pub use singleflight::{
     ProducerGuard, SingleflightOutcome, enter_singleflight, enter_singleflight_with_remote,
@@ -968,6 +970,157 @@ mod tests {
         }
 
         srv.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rolling_session_cap_evicts_oldest_fork_and_fast_usage_tracks_gc() {
+        let dir = temp_dir("rolling-sessions");
+        let store = CasStore::open(dir.join("store")).unwrap();
+        let unit = sample_unit("demo", TargetKind::Lib).unit_id();
+        let inc = dir.join("inc");
+        let mut sids = Vec::new();
+        for idx in 1..=5u8 {
+            let stem = format!("s-000000000{idx}-aaaaaaa");
+            let sdir = inc.join("demo-unit1").join(format!("{stem}-final"));
+            fs::create_dir_all(&sdir).unwrap();
+            fs::write(sdir.join("dep-graph.bin"), format!("dg-{idx}")).unwrap();
+            fs::write(sdir.join("query-cache.bin"), format!("qc-{idx}")).unwrap();
+            fs::write(sdir.join("obj.o"), vec![idx; 4096]).unwrap();
+            thread::sleep(Duration::from_millis(15));
+            let sid = snapshot_incremental_session_for_dir(
+                &store,
+                &inc,
+                "demo",
+                Some("demo-unit1"),
+                unit,
+                BTreeMap::new(),
+            )
+            .unwrap()
+            .unwrap();
+            sids.push(sid);
+        }
+
+        let index_dir = store
+            .root()
+            .join("sessions")
+            .join("index")
+            .join(&unit.0.to_hex()[..2])
+            .join(unit.0.to_hex());
+        let json_count = fs::read_dir(&index_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+            .count();
+        assert_eq!(json_count, 3);
+        assert!(store.load_session(sids[0]).is_err());
+        assert!(store.load_session(sids[1]).is_err());
+        assert!(store.load_session(sids[4]).is_ok());
+
+        let fast = store.usage_fast().unwrap();
+        assert!(fast.blob_bytes >= 5 * 4096);
+        assert_eq!(fast.session_count, 3);
+
+        let lease = store.shared_gc_lease().unwrap();
+        assert!(store.try_gc_nonblocking(0, &[]).unwrap().is_none());
+        drop(lease);
+
+        let report = store.try_gc_nonblocking(0, &[]).unwrap().unwrap();
+        assert_eq!(report.bytes_after, 0);
+        let after = store.usage_fast().unwrap();
+        assert_eq!(after.blob_bytes, 0);
+        assert_eq!(after.blob_count, 0);
+        assert_eq!(after.session_count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_session_skips_active_locks_and_isolates_sibling_crate_dirs() {
+        let dir = temp_dir("inc-lock-isolation");
+        let store = CasStore::open(dir.join("store")).unwrap();
+        let unit = sample_unit("demo", TargetKind::Lib).unit_id();
+        let inc = dir.join("inc");
+
+        let lib_dir = inc.join("demo-lib111");
+        let test_dir = inc.join("demo-test222");
+        let lib_s1 = lib_dir.join("s-0000000001-aaaaaaa-final");
+        let test_s1 = test_dir.join("s-0000000001-bbbbbbb-final");
+        let test_s2 = test_dir.join("s-0000000002-ccccccc-final");
+        fs::create_dir_all(&lib_s1).unwrap();
+        fs::create_dir_all(&test_s1).unwrap();
+        fs::create_dir_all(&test_s2).unwrap();
+        fs::write(lib_s1.join("dep-graph.bin"), b"lib-dg-1").unwrap();
+        fs::write(test_s1.join("dep-graph.bin"), b"test-dg-1").unwrap();
+        fs::write(test_s2.join("dep-graph.bin"), b"test-dg-2").unwrap();
+
+        let before = snapshot_crate_dir_stamps(&inc, "demo");
+        thread::sleep(Duration::from_millis(15));
+        let lib_s2 = lib_dir.join("s-0000000002-ddddddd-final");
+        fs::create_dir_all(&lib_s2).unwrap();
+        fs::write(lib_s2.join("dep-graph.bin"), b"lib-dg-2").unwrap();
+
+        let updated = find_updated_crate_dir(&inc, "demo", &before);
+        assert_eq!(updated.as_deref(), Some("demo-lib111"));
+
+        let tracked_files: BTreeMap<_, _> = [(
+            RPath::from_utf8(Root::Ws, "src/lib.rs").unwrap(),
+            Digest::hash_bytes(b"v1"),
+        )]
+        .into_iter()
+        .collect();
+        let sid = snapshot_incremental_session_for_dir(
+            &store,
+            &inc,
+            "demo",
+            updated.as_deref(),
+            unit,
+            tracked_files.clone(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(store.load_session(sid).is_ok());
+
+        assert_eq!(prune_incremental_crate_dir(&inc, "demo-lib111", 1), 1);
+        assert!(!lib_s1.exists());
+        assert!(lib_s2.exists());
+        assert!(test_s1.exists());
+        assert!(test_s2.exists());
+
+        let inc_b = dir.join("inc-b");
+        let target_dir = inc_b.join("demo-lib111");
+        fs::create_dir_all(&target_dir).unwrap();
+        let active_lock = hstn_sys::FileLock::acquire_exclusive(
+            &target_dir.join("s-9999999999-active.lock"),
+        )
+        .unwrap();
+        assert!(crate_dir_has_active_lock(&target_dir));
+        assert!(has_active_unit_lock(&store, &inc_b, unit));
+        assert!(
+            hydrate_fork_session_with_files(&store, &inc_b, unit, &tracked_files)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            snapshot_incremental_session_for_dir(
+                &store,
+                &inc_b,
+                "demo",
+                Some("demo-lib111"),
+                unit,
+                tracked_files.clone(),
+            )
+            .unwrap()
+            .is_none()
+        );
+        drop(active_lock);
+        assert!(!has_active_unit_lock(&store, &inc_b, unit));
+        assert!(
+            hydrate_fork_session_with_files(&store, &inc_b, unit, &tracked_files)
+                .unwrap()
+                .is_some()
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

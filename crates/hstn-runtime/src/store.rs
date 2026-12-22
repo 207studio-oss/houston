@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hstn_core::{
     Digest, Generation, ProbeId, Root, Session, SessionId, View, decode_generation, decode_session,
@@ -13,7 +13,7 @@ use hstn_sys::{
     remove_read_only_file, set_read_only, unique_staging_path, write_atomic,
 };
 use memchr::memmem;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StoreUsage {
@@ -49,12 +49,17 @@ pub struct CasStore {
 
 impl CasStore {
     pub fn open(root: PathBuf) -> io::Result<Self> {
-        if !root.join("probes").is_dir() {
+        let fresh = !root.join("probes").is_dir();
+        if fresh {
             for sub in ["blobs", "generations", "sessions", "views", "leases", "probes"] {
                 fs::create_dir_all(root.join(sub))?;
             }
         }
-        Ok(Self { root })
+        let store = Self { root };
+        if fresh && !store.stats_path().is_file() {
+            store.write_stats_hint(StoreUsage::default(), None, true);
+        }
+        Ok(store)
     }
 
     pub fn root(&self) -> &Path {
@@ -138,7 +143,12 @@ impl CasStore {
             if !self.verify_blob(digest) {
                 return Err(err);
             }
+            return Ok(());
         }
+        self.bump_stats_hint(|u| {
+            u.blob_bytes = u.blob_bytes.saturating_add(bytes.len() as u64);
+            u.blob_count = u.blob_count.saturating_add(1);
+        });
         Ok(())
     }
 
@@ -158,6 +168,7 @@ impl CasStore {
             let _ = fs::remove_file(&staged);
             return Err(err);
         }
+        let size = fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
         if let Err(err) = set_read_only(&staged) {
             let _ = fs::remove_file(&staged);
             return Err(err);
@@ -167,7 +178,12 @@ impl CasStore {
             if !self.verify_blob(&digest) {
                 return Err(err);
             }
+            return Ok(digest);
         }
+        self.bump_stats_hint(|u| {
+            u.blob_bytes = u.blob_bytes.saturating_add(size);
+            u.blob_count = u.blob_count.saturating_add(1);
+        });
         Ok(digest)
     }
 
@@ -183,6 +199,7 @@ impl CasStore {
             let _ = fs::remove_file(&staged);
             return Err(err);
         }
+        let size = fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
         let scanned = scan_file_streaming(&staged, needles);
         let (digest, matched) = match scanned {
             Ok(v) => v,
@@ -210,7 +227,12 @@ impl CasStore {
             if !self.verify_blob(&digest) {
                 return Err(err);
             }
+            return Ok((digest, matched));
         }
+        self.bump_stats_hint(|u| {
+            u.blob_bytes = u.blob_bytes.saturating_add(size);
+            u.blob_count = u.blob_count.saturating_add(1);
+        });
         Ok((digest, matched))
     }
 
@@ -237,8 +259,14 @@ impl CasStore {
         }
         let input_id = generation.input_id();
         let path = self.generation_path(generation.probe, input_id);
+        let existed = path.is_file();
         let encoded = encode_generation(generation);
         write_atomic(&path, &encoded)?;
+        if !existed {
+            self.bump_stats_hint(|u| {
+                u.generation_count = u.generation_count.saturating_add(1);
+            });
+        }
         Ok(input_id)
     }
 
@@ -290,8 +318,26 @@ impl CasStore {
         }
         let id = session.id();
         let path = self.session_path(id);
+        let existed = path.is_file();
         write_atomic(&path, &encode_session(session))?;
+        if !existed {
+            self.bump_stats_hint(|u| {
+                u.session_count = u.session_count.saturating_add(1);
+            });
+        }
         Ok(id)
+    }
+
+    pub(crate) fn remove_session_file(&self, id: SessionId) -> bool {
+        let path = self.session_path(id);
+        if fs::remove_file(&path).is_ok() {
+            self.bump_stats_hint(|u| {
+                u.session_count = u.session_count.saturating_sub(1);
+            });
+            true
+        } else {
+            false
+        }
     }
 
     pub fn load_session(&self, id: SessionId) -> io::Result<Session> {
@@ -302,7 +348,13 @@ impl CasStore {
     pub fn save_view(&self, name: &str, view: &View) -> io::Result<PathBuf> {
         let safe = Digest::hash_bytes(name.as_bytes()).to_hex();
         let path = self.root.join("views").join(format!("{safe}.view"));
+        let existed = path.is_file();
         write_atomic(&path, &encode_view(view))?;
+        if !existed {
+            self.bump_stats_hint(|u| {
+                u.view_count = u.view_count.saturating_add(1);
+            });
+        }
         Ok(path)
     }
 
@@ -340,19 +392,33 @@ impl CasStore {
         Ok(placements)
     }
 
+    pub fn usage_fast(&self) -> io::Result<StoreUsage> {
+        if let Some((usage, _)) = self.read_stats_hint() {
+            return Ok(usage);
+        }
+        self.usage()
+    }
+
+    pub fn estimated_blob_bytes(&self) -> Option<u64> {
+        self.read_stats_hint().map(|(u, _)| u.blob_bytes)
+    }
+
     pub fn usage(&self) -> io::Result<StoreUsage> {
         let blobs = self.scan_blobs()?;
         let blob_bytes = blobs.values().map(|(_, sz)| *sz).sum();
         let generation_count = self.scan_generation_files()?.len();
         let session_count = count_files_with_ext(&self.root.join("sessions"), "sess");
         let view_count = count_files_with_ext(&self.root.join("views"), "view");
-        Ok(StoreUsage {
+        let usage = StoreUsage {
             blob_bytes,
             blob_count: blobs.len(),
             generation_count,
             session_count,
             view_count,
-        })
+        };
+        let last_gc = self.read_stats_hint().and_then(|(_, g)| g);
+        self.write_stats_hint(usage, last_gc, true);
+        Ok(usage)
     }
 
     pub fn verify_integrity(&self) -> io::Result<IntegrityReport> {
@@ -379,11 +445,28 @@ impl CasStore {
 
     pub fn gc(&self, cap_bytes: u64, active_roots: &[Digest]) -> io::Result<GcReport> {
         let _lock = FileLock::acquire_exclusive(&self.gc_lock_path())?;
+        self.gc_locked(cap_bytes, active_roots)
+    }
+
+    pub fn try_gc_nonblocking(
+        &self,
+        cap_bytes: u64,
+        active_roots: &[Digest],
+    ) -> io::Result<Option<GcReport>> {
+        let Some(_lock) = FileLock::try_exclusive(&self.gc_lock_path())? else {
+            return Ok(None);
+        };
+        self.gc_locked(cap_bytes, active_roots).map(Some)
+    }
+
+    fn gc_locked(&self, cap_bytes: u64, active_roots: &[Digest]) -> io::Result<GcReport> {
         let blobs = self.scan_blobs()?;
         let bytes_before: u64 = blobs.values().map(|(_, sz)| *sz).sum();
 
+        let views = self.scan_views();
+        let view_count = views.len();
         let mut hard_pinned: BTreeSet<Digest> = active_roots.iter().copied().collect();
-        for view in self.scan_views() {
+        for view in views {
             for entry in view.entries() {
                 hard_pinned.insert(entry.blob);
             }
@@ -405,6 +488,7 @@ impl CasStore {
         }
 
         let mut roots: Vec<GcRoot> = Vec::new();
+        let mut live_generations = 0usize;
 
         for (mtime, path) in self.scan_generation_files()? {
             let Ok(bytes) = fs::read(&path) else {
@@ -414,6 +498,7 @@ impl CasStore {
                 let _ = fs::remove_file(&path);
                 continue;
             };
+            live_generations += 1;
             let is_pinned = generation_is_hard_pinned(&generation, &hard_pinned);
             let unique_blobs: Vec<Digest> = generation
                 .required_blobs()
@@ -514,6 +599,19 @@ impl CasStore {
 
         self.prune_dead_session_fork_records(&live_sessions);
 
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let post_usage = StoreUsage {
+            blob_bytes: bytes_after,
+            blob_count: blobs.len().saturating_sub(removed_blobs),
+            generation_count: live_generations.saturating_sub(removed_generations),
+            session_count: live_sessions.len(),
+            view_count,
+        };
+        self.write_stats_hint(post_usage, Some(now_s), true);
+
         Ok(GcReport {
             bytes_before,
             bytes_after,
@@ -522,6 +620,47 @@ impl CasStore {
             removed_buildscripts,
             removed_blobs,
         })
+    }
+
+    fn stats_path(&self) -> PathBuf {
+        self.root.join("stats.json")
+    }
+
+    fn read_stats_hint(&self) -> Option<(StoreUsage, Option<u64>)> {
+        let bytes = fs::read(self.stats_path()).ok()?;
+        let doc: Value = serde_json::from_slice(&bytes).ok()?;
+        let usage = StoreUsage {
+            blob_bytes: doc["blob_bytes"].as_u64()?,
+            blob_count: usize::try_from(doc["blob_count"].as_u64()?).ok()?,
+            generation_count: usize::try_from(doc["generation_count"].as_u64()?).ok()?,
+            session_count: usize::try_from(doc["session_count"].as_u64()?).ok()?,
+            view_count: usize::try_from(doc["view_count"].as_u64()?).ok()?,
+        };
+        let last_gc = doc["last_gc_unix_s"].as_u64();
+        Some((usage, last_gc))
+    }
+
+    fn write_stats_hint(&self, usage: StoreUsage, last_gc_unix_s: Option<u64>, exact: bool) {
+        let doc = json!({
+            "blob_bytes": usage.blob_bytes,
+            "blob_count": usage.blob_count,
+            "generation_count": usage.generation_count,
+            "session_count": usage.session_count,
+            "view_count": usage.view_count,
+            "last_gc_unix_s": last_gc_unix_s,
+            "exact": exact,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&doc) {
+            let _ = write_atomic(&self.stats_path(), &bytes);
+        }
+    }
+
+    fn bump_stats_hint(&self, update: impl FnOnce(&mut StoreUsage)) {
+        let Some((mut usage, last_gc)) = self.read_stats_hint() else {
+            return;
+        };
+        update(&mut usage);
+        self.write_stats_hint(usage, last_gc, false);
     }
 
     pub(crate) fn probe_lock_path(&self, probe: ProbeId) -> PathBuf {
