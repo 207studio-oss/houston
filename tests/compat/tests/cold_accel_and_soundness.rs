@@ -350,3 +350,45 @@ fn fast_linker_links_and_reuses_cleanly() {
     );
     assert_eq!(count_events(&h.read_run_log(), "fl_demo"), (1, 0, 0));
 }
+
+#[test]
+fn long_command_line_spills_via_args_file_cleanly() {
+    let h = CompatHarness::new("cold-long-cmdline");
+    let files = &[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"long_cli_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[profile.dev]\ndebug = 0\n",
+        ),
+        (
+            "src/main.rs",
+            "#[cfg(hstn_long_tail)]\nfn main() { println!(\"long-cli-ok\"); }\n",
+        ),
+    ];
+    let a = h.write_project("a", files);
+    let b = h.write_project("b", files);
+    let ta = h.root.join("ta");
+    let tb = h.root.join("tb");
+
+    let mut rustflags = String::new();
+    for i in 0..350 {
+        rustflags.push_str(&format!("--cfg hstn_padding_flag_long_identifier_{i:04} "));
+    }
+    rustflags.push_str("--cfg hstn_long_tail");
+    assert!(rustflags.len() > 12 * 1024);
+
+    let ra = h.run_cargo_hstn(&a, &ta, &["build"], &[("RUSTFLAGS", &rustflags)]);
+    assert!(ra.success, "long-cmdline cold build failed: {}", ra.stderr);
+    assert_eq!(
+        h.run_exe(&exe_path(&ta, "debug", "long_cli_demo"), &[]).stdout,
+        "long-cli-ok\n"
+    );
+
+    h.clear_run_log();
+    let rb = h.run_cargo_hstn(&b, &tb, &["build"], &[("RUSTFLAGS", &rustflags)]);
+    assert!(rb.success, "long-cmdline warm build failed: {}", rb.stderr);
+    assert_eq!(
+        h.run_exe(&exe_path(&tb, "debug", "long_cli_demo"), &[]).stdout,
+        "long-cli-ok\n"
+    );
+    assert_eq!(count_events(&h.read_run_log(), "long_cli_demo"), (1, 0, 0));
+}
