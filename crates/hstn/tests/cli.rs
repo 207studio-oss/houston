@@ -401,3 +401,52 @@ fn cargo_rejects_wrapper_only_path_and_explicit_wrapper_reentry() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("recursive hstn cargo"));
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn cargo_clippy_exposes_rustc_named_driver_shim() {
+    let home = temp_home("clippy-shim");
+    let proj = home.join("proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"clippy_shim_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(proj.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+
+    let cargo_bin = Path::new(env!("CARGO"));
+    let clippy_driver =
+        cargo_bin.with_file_name(format!("clippy-driver{}", std::env::consts::EXE_SUFFIX));
+    if !clippy_driver.is_file() {
+        let _ = fs::remove_dir_all(&home);
+        return;
+    }
+    let real_rustc = cargo_bin.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+    let renamed_driver = home.join(format!("hstn-rustc{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_rustc, &renamed_driver).unwrap();
+    #[cfg(windows)]
+    fs::copy(&real_rustc, &renamed_driver).unwrap();
+
+    let target_dir = home.join("target");
+    let out = Command::new(HSTN)
+        .args(["cargo", "clippy", "--all-targets", "--target-dir"])
+        .arg(&target_dir)
+        .args(["--", "-D", "warnings"])
+        .current_dir(&proj)
+        .env("HSTN_HOME", &home)
+        .env("HSTN_CARGO", cargo_bin)
+        .env("HSTN_RUSTC", &renamed_driver)
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        home.join("shims")
+            .join(format!("rustc{}", std::env::consts::EXE_SUFFIX))
+            .exists()
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}

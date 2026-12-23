@@ -561,6 +561,61 @@ fn resolve_hstn_rustc() -> io::Result<PathBuf> {
     ))
 }
 
+fn first_cargo_subcommand(args: &[OsString]) -> Option<&str> {
+    args.iter()
+        .filter_map(|a| a.to_str())
+        .find(|s| !s.starts_with('+') && !s.starts_with('-'))
+}
+
+fn ensure_rustc_named_driver(home: &Path, driver: &Path) -> io::Result<PathBuf> {
+    if driver.file_stem() == Some(std::ffi::OsStr::new("rustc")) {
+        return Ok(driver.to_path_buf());
+    }
+    let shims_dir = home.join("shims");
+    fs::create_dir_all(&shims_dir)?;
+    let shim = shims_dir.join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+    let target = fs::canonicalize(driver).unwrap_or_else(|_| driver.to_path_buf());
+    #[cfg(unix)]
+    {
+        if fs::read_link(&shim).ok().as_deref() != Some(target.as_path()) {
+            let stage = unique_staging_path(&shims_dir);
+            std::os::unix::fs::symlink(&target, &stage)?;
+            if let Err(err) = fs::rename(&stage, &shim) {
+                let _ = fs::remove_file(&stage);
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let needs_update = match (fs::metadata(&shim), fs::metadata(&target)) {
+            (Ok(a), Ok(b)) => a.len() != b.len() || a.modified().ok() != b.modified().ok(),
+            _ => true,
+        };
+        if needs_update {
+            let stage = unique_staging_path(&shims_dir);
+            if fs::hard_link(&target, &stage).is_err() {
+                fs::copy(&target, &stage)?;
+            }
+            if fs::rename(&stage, &shim).is_err() {
+                let _ = fs::remove_file(&shim);
+                if let Err(err) = fs::rename(&stage, &shim) {
+                    let _ = fs::remove_file(&stage);
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(shim)
+}
+
+fn sibling_driver_bin(driver: &Path) -> Option<PathBuf> {
+    let sibling = driver
+        .parent()?
+        .join(format!("hstn-rustc-driver{}", std::env::consts::EXE_SUFFIX));
+    is_runnable_driver(&sibling).then_some(sibling)
+}
+
 fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
     if std::env::var_os("HSTN_CARGO_ACTIVE").is_some() {
         return Err(io::Error::other("recursive hstn cargo invocation"));
@@ -651,6 +706,11 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
     let sysroot = resolve_driver_sysroot(&driver);
     let cargo_bin = resolve_cargo_bin(sysroot.as_deref(), insert_at > 0)?;
     let rustdoc_bin = resolve_rustdoc_bin(sysroot.as_deref());
+    let rustc_env_path = if first_cargo_subcommand(&cargo_args) == Some("clippy") {
+        ensure_rustc_named_driver(home, &driver)?
+    } else {
+        driver.clone()
+    };
 
     let external_log = std::env::var_os("HSTN_RUN_LOG")
         .filter(|v| !v.is_empty())
@@ -673,12 +733,34 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
         .env("HSTN_CARGO_ACTIVE", "1")
         .env("HSTN_HOME", home)
         .env("HSTN_RUN_LOG", &run_log_path)
-        .env("RUSTC", &driver)
-        .env("CARGO_BUILD_RUSTC", &driver)
+        .env("RUSTC", &rustc_env_path)
+        .env("CARGO_BUILD_RUSTC", &rustc_env_path)
         .env("RUSTC_WRAPPER", "")
         .env("CARGO_BUILD_RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
         .env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "");
+    if rustc_env_path != driver
+        && std::env::var_os("HSTN_RUSTC_DRIVER")
+            .filter(|v| !v.is_empty())
+            .is_none()
+        && let Some(sibling) = sibling_driver_bin(&driver)
+    {
+        cmd.env("HSTN_RUSTC_DRIVER", sibling);
+    }
+    if insert_at == 0
+        && let Some(ref sr) = sysroot
+    {
+        let sr_bin = sr.join("bin");
+        if sr_bin.is_dir() {
+            let mut paths = vec![sr_bin];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+    }
     if let Some(ref rustdoc) = rustdoc_bin {
         cmd.env("RUSTDOC", rustdoc)
             .env("CARGO_BUILD_RUSTDOC", rustdoc);
