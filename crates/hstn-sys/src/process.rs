@@ -38,10 +38,10 @@ pub fn configure_driver_environment(cmd: &mut Command, sysroot: &Path) -> io::Re
     {
         let extra = [sysroot.join("lib")];
         let joined = prepend_env_search_dirs(
-            std::env::var_os("DYLD_FALLBACK_LIBRARY_PATH").as_deref(),
+            std::env::var_os("DYLD_LIBRARY_PATH").as_deref(),
             &extra,
         )?;
-        cmd.env("DYLD_FALLBACK_LIBRARY_PATH", joined);
+        cmd.env("DYLD_LIBRARY_PATH", joined);
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
