@@ -81,7 +81,11 @@ jobs:
           } > "$stage/TOOLCHAIN.txt"
 
           sysroot="$(rustc --print sysroot)"
-          HSTN_SYSROOT="$sysroot" "$stage/hstn-rustc${EXT}" -vV >/dev/null
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            sh scripts/check-macos-bundle.sh "$stage" "$sysroot"
+          else
+            HSTN_SYSROOT="$sysroot" "$stage/hstn-rustc${EXT}" -vV >/dev/null
+          fi
           "$stage/hstn${EXT}" status >/dev/null
 
           if [[ "$ARCHIVE" == "tar.gz" ]]; then
