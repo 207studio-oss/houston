@@ -49,16 +49,24 @@ fn hstn_rustc_shim_has_no_librustc_driver_linkage_and_locates_sibling_driver() {
         sibling.display()
     );
 
-    if let Some(libs) = linked_libraries_text(shim) {
+    let linked = linked_libraries_text(shim);
+    #[cfg(target_os = "macos")]
+    assert!(linked.is_some(), "otool -L failed");
+    if let Some(libs) = linked {
         assert!(
             !libs.contains("rustc_driver"),
             "pure-Rust hstn-rustc shim must not link librustc_driver:\n{libs}"
         );
     }
     let raw = fs::read(shim).unwrap();
+    let import: &[u8] = if cfg!(target_os = "macos") {
+        b"@rpath/librustc_driver"
+    } else {
+        b"rustc_driver"
+    };
     assert!(
-        !contains_subslice(&raw, b"rustc_driver"),
-        "pure-Rust hstn-rustc shim binary must not reference rustc_driver"
+        !contains_subslice(&raw, import),
+        "pure-Rust hstn-rustc shim binary must not import rustc_driver"
     );
 
     let proj = h.write_project(
