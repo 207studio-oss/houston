@@ -52,6 +52,36 @@ fn hstn_home() -> PathBuf {
     base.join(".cache").join("hstn")
 }
 
+#[cfg(target_os = "macos")]
+fn pinned_sysroot() -> io::Result<PathBuf> {
+    let compiled = Path::new(env!("HSTN_PINNED_SYSROOT"));
+    let root = std::env::var_os("HSTN_SYSROOT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            if compiled.parent()?.file_name()? != "toolchains" {
+                return None;
+            }
+            let home = std::env::var_os("RUSTUP_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::home_dir().map(|p| p.join(".rustup")))?;
+            Some(home.join("toolchains").join(compiled.file_name()?))
+        })
+        .unwrap_or_else(|| compiled.to_owned());
+    for name in [env!("HSTN_DRIVER_DYLIB"), "libLLVM.dylib"] {
+        let lib = root.join("lib").join(name);
+        if !lib.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("missing {}. Set HSTN_SYSROOT to the matching nightly", lib.display()),
+            ));
+        }
+    }
+    Ok(root)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn pinned_sysroot() -> PathBuf {
     if let Some(v) = std::env::var_os("HSTN_SYSROOT")
         && !v.is_empty()
@@ -1108,6 +1138,15 @@ fn main() -> ExitCode {
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
+    #[cfg(target_os = "macos")]
+    let sysroot = match pinned_sysroot() {
+        Ok(root) => root,
+        Err(err) => {
+            eprintln!("hstn-rustc: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
     let sysroot = pinned_sysroot();
     let effective_args = with_default_sysroot(&raw_args, &sysroot);
     let bundle = bundle_digest();
