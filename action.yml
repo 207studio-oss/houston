@@ -231,6 +231,10 @@ runs:
           hstn_home_native="${hstn_home_unix}"
         fi
 
+        if [[ "${RUNNER_OS}" == "macOS" ]]; then
+          HSTN_SYSROOT="$sysroot" "${install_dir}/hstn-rustc" -vV >/dev/null
+        fi
+
         echo "${path_entry}" >> "${GITHUB_PATH}"
         {
           echo "HSTN_SYSROOT=${sysroot}"
