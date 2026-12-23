@@ -371,3 +371,33 @@ fn cargo_auto_selects_sysroot_cargo_over_path_and_reports_run_log_counts() {
 
     let _ = fs::remove_dir_all(&home);
 }
+
+#[cfg(unix)]
+#[test]
+fn cargo_rejects_wrapper_only_path_and_explicit_wrapper_reentry() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("cargo-cycle");
+    let wrapper = home.join("cargo");
+    fs::write(&wrapper, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = Command::new(HSTN);
+    cmd.args(["cargo", "--version"])
+        .env("HSTN_HOME", &home)
+        .env("HSTN_SYSROOT", &home)
+        .env("HSTN_RUSTC", HSTN)
+        .env("PATH", &home)
+        .env_remove("HSTN_CARGO");
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no Cargo binary"));
+
+    fs::write(&wrapper, "#!/bin/sh\ntest -z \"$REENTERED\" || exit 88\nexport REENTERED=1\nexec \"$TEST_HSTN\" cargo \"$@\"\n").unwrap();
+    let out = cmd
+        .env("TEST_HSTN", HSTN)
+        .env("HSTN_CARGO", &wrapper)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("recursive hstn cargo"));
+    fs::remove_dir_all(home).unwrap();
+}

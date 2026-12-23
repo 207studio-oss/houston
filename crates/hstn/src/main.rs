@@ -314,10 +314,10 @@ fn cmd_doctor(home: &Path) -> io::Result<()> {
     match resolve_hstn_rustc() {
         Ok(driver) => {
             let sysroot = resolve_driver_sysroot(&driver);
-            let cargo_bin = resolve_cargo_bin(sysroot.as_deref(), false);
+            let cargo_bin = resolve_cargo_bin(sysroot.as_deref(), false)?;
             let rustdoc_bin = resolve_rustdoc_bin(sysroot.as_deref());
             let rustc_ver = query_tool_version(&driver);
-            let cargo_ver = query_tool_version(Path::new(&cargo_bin));
+            let cargo_ver = query_tool_version(&cargo_bin);
             let rustdoc_ver = rustdoc_bin.as_deref().and_then(query_tool_version);
             println!(
                 "  toolchain: rustc={} ({})",
@@ -326,7 +326,7 @@ fn cmd_doctor(home: &Path) -> io::Result<()> {
             );
             println!(
                 "  cargo: {} ({})",
-                Path::new(&cargo_bin).display(),
+                cargo_bin.display(),
                 cargo_ver.as_deref().unwrap_or("unknown")
             );
             match (&rustdoc_bin, &rustdoc_ver) {
@@ -442,28 +442,36 @@ fn resolve_rustdoc_bin(sysroot: Option<&Path>) -> Option<PathBuf> {
     is_runnable_driver(&candidate).then_some(candidate)
 }
 
-fn resolve_cargo_bin(sysroot: Option<&Path>, explicit_toolchain_arg: bool) -> OsString {
+fn resolve_cargo_bin(sysroot: Option<&Path>, explicit_toolchain_arg: bool) -> io::Result<PathBuf> {
     if let Some(explicit) = std::env::var_os("HSTN_CARGO").filter(|v| !v.is_empty()) {
-        return explicit;
+        let path = PathBuf::from(explicit);
+        if path.components().count() > 1 && is_runnable_driver(&path) {
+            return Ok(path);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HSTN_CARGO must point to an executable Cargo path",
+        ));
     }
     if !explicit_toolchain_arg
         && let Some(sr) = sysroot
     {
-        let candidate = sr
-            .join("bin")
-            .join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+        let candidate = sr.join("bin").join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
         if is_runnable_driver(&candidate) && !is_shell_script(&candidate) {
-            return candidate.into_os_string();
+            return Ok(candidate);
         }
     }
-    if let Some(real) = find_real_cargo_in_path() {
-        return real.into_os_string();
-    }
-    OsString::from("cargo")
+    find_real_cargo_in_path().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "no Cargo binary found; set HSTN_CARGO")
+    })
 }
 
 fn query_tool_version(bin: &Path) -> Option<String> {
-    let out = Command::new(bin).arg("--version").output().ok()?;
+    let out = Command::new(bin)
+        .env("HSTN_CARGO_ACTIVE", "1")
+        .arg("--version")
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -554,6 +562,9 @@ fn resolve_hstn_rustc() -> io::Result<PathBuf> {
 }
 
 fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
+    if std::env::var_os("HSTN_CARGO_ACTIVE").is_some() {
+        return Err(io::Error::other("recursive hstn cargo invocation"));
+    }
     let mut no_reuse = false;
     let mut virtual_ws = false;
     let mut checksum_freshness = false;
@@ -638,7 +649,7 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
 
     let driver = resolve_hstn_rustc()?;
     let sysroot = resolve_driver_sysroot(&driver);
-    let cargo_bin = resolve_cargo_bin(sysroot.as_deref(), insert_at > 0);
+    let cargo_bin = resolve_cargo_bin(sysroot.as_deref(), insert_at > 0)?;
     let rustdoc_bin = resolve_rustdoc_bin(sysroot.as_deref());
 
     let external_log = std::env::var_os("HSTN_RUN_LOG")
@@ -659,6 +670,7 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<ExitCode> {
     let started = Instant::now();
     let mut cmd = Command::new(&cargo_bin);
     cmd.args(&cargo_args)
+        .env("HSTN_CARGO_ACTIVE", "1")
         .env("HSTN_HOME", home)
         .env("HSTN_RUN_LOG", &run_log_path)
         .env("RUSTC", &driver)
