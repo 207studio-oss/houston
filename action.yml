@@ -187,7 +187,15 @@ runs:
         else
           user_root="${HOME}"
         fi
-        install_dir="${user_root}/.local/bin"
+        if [[ -n "${RUNNER_TEMP:-}" ]]; then
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            install_dir="$(cygpath -u "${RUNNER_TEMP}")/hstn-bin"
+          else
+            install_dir="${RUNNER_TEMP}/hstn-bin"
+          fi
+        else
+          install_dir="${user_root}/.local/bin"
+        fi
         hstn_home_unix="${user_root}/.cache/hstn"
         mkdir -p "${install_dir}" \
           "${hstn_home_unix}/blobs" \
