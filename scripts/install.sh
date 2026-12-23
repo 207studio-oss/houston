@@ -17,14 +17,18 @@ mkdir -p "$prefix"
 
 cd "$here"
 RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER= \
-  cargo build --release --locked -p hstn
+  HSTN=off cargo build --release --locked -p hstn
 workspace_target=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 
 RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER= \
-  CARGO_BUILD_RUSTC="$nightly_rustc" \
+  RUSTC="$nightly_rustc" CARGO_BUILD_RUSTC="$nightly_rustc" \
   "$nightly_cargo" build --release --locked --bins \
   --manifest-path "$here/compiler/hstn-rustc/Cargo.toml" \
   --target-dir "$driver_target"
+
+if [ "$(uname -s)" = Darwin ]; then
+  sh "$here/scripts/check-macos-bundle.sh" "$driver_target/release" "$("$nightly_rustc" --print sysroot)"
+fi
 
 cp "$workspace_target/release/hstn" "$prefix/hstn"
 cp "$driver_target/release/hstn-rustc" "$prefix/hstn-rustc"
