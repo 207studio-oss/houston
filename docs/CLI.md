@@ -92,6 +92,6 @@ Inspects host memory/pressure signals, checks whether local CAS exceeds `HSTN_CA
 | `HSTN_VIRTUAL_WS_ROOT` | *(unset)* | Virtual workspace path prefix for cross-worktree normalization. |
 | `HSTN_RUSTC` | sibling `hstn-rustc` | Explicit executable path to `hstn-rustc` shim. |
 | `HSTN_RUSTC_DRIVER` | sibling `hstn-rustc-driver` | Explicit executable path to `hstn-rustc-driver`. |
-| `HSTN_CARGO` | `cargo` | Override the `cargo` binary invoked by `hstn cargo`. |
-| `HSTN_SYSROOT` | compiled pinned sysroot | Override the nightly sysroot used by `hstn-rustc-driver`. |
+| `HSTN_CARGO` | sysroot, then PATH | Set an explicit executable path such as `/opt/homebrew/opt/rustup/bin/cargo`. Automatic discovery skips shell wrappers. Recursive calls to `hstn cargo` fail immediately. |
+| `HSTN_SYSROOT` | pinned toolchain | Override the nightly sysroot. On macOS the shim looks under `$RUSTUP_HOME/toolchains` (default `~/.rustup/toolchains`) for the build toolchain name and checks its driver and LLVM libraries. Install the nightly listed in `TOOLCHAIN.txt` for a release bundle. |
 | `HSTN_RUN_LOG` | *(unset)* | Optional path for structured per-invocation hit/miss/replay event logs. |
