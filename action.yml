@@ -205,8 +205,11 @@ runs:
         if [[ -z "$tc" ]]; then
           tc="nightly"
         fi
+        if [[ "${tc}" != *"-${target}" ]]; then
+          tc="${tc}-${target}"
+        fi
 
-        rustup_args=(--profile minimal --no-self-update --component rustc-dev --component llvm-tools-preview)
+        rustup_args=(--profile minimal --no-self-update --component rustc-dev --component llvm-tools-preview --component clippy)
         if [[ "${INPUT_CRANELIFT}" == "true" && "${target}" != "aarch64-pc-windows-msvc" ]]; then
           rustup_args+=(--component rustc-codegen-cranelift-preview)
         fi
@@ -231,9 +234,7 @@ runs:
           hstn_home_native="${hstn_home_unix}"
         fi
 
-        if [[ "${RUNNER_OS}" == "macOS" ]]; then
-          HSTN_SYSROOT="$sysroot" "${install_dir}/hstn-rustc" -vV >/dev/null
-        fi
+        HSTN_SYSROOT="$sysroot" "${install_dir}/hstn-rustc${ext}" -vV >/dev/null
 
         echo "${path_entry}" >> "${GITHUB_PATH}"
         {
