@@ -1,4 +1,5 @@
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -65,6 +66,26 @@ impl<T> EnvSetting<T> {
     }
 }
 
+fn parse_tail_threads(raw: &str) -> Option<usize> {
+    parse_count(raw).filter(|count| (1..=16).contains(count))
+}
+
+pub(crate) const NO_REUSE: EnvSetting<bool> = EnvSetting {
+    name: "HSTN_NO_REUSE",
+    parse: parse_flag,
+};
+pub(crate) const FAST_LINKER: EnvSetting<bool> = EnvSetting {
+    name: "HSTN_FAST_LINKER",
+    parse: parse_flag,
+};
+pub(crate) const AUTO_GC: EnvSetting<bool> = EnvSetting {
+    name: "HSTN_AUTO_GC",
+    parse: parse_flag,
+};
+pub(crate) const TAIL_THREADS: EnvSetting<usize> = EnvSetting {
+    name: "HSTN_TAIL_THREADS",
+    parse: parse_tail_threads,
+};
 pub(crate) const CAP: EnvSetting<u64> = EnvSetting {
     name: "HSTN_CAP",
     parse: parse_byte_size,
@@ -108,16 +129,49 @@ pub(crate) fn configured_max_unit_sessions() -> io::Result<usize> {
         .unwrap_or(DEFAULT_MAX_UNIT_SESSIONS))
 }
 
+pub fn configured_no_reuse() -> io::Result<bool> {
+    Ok(NO_REUSE.read()?.unwrap_or(false))
+}
+
+pub fn configured_fast_linker() -> io::Result<bool> {
+    Ok(FAST_LINKER.read()?.unwrap_or(false))
+}
+
+pub fn configured_auto_gc() -> io::Result<bool> {
+    Ok(AUTO_GC.read()?.unwrap_or(true))
+}
+
+pub fn configured_tail_threads() -> io::Result<Option<usize>> {
+    TAIL_THREADS.read()
+}
+
 pub fn hstn_home() -> io::Result<PathBuf> {
-    resolve_home(
+    resolve_home_dir(
+        "HSTN_HOME",
         std::env::var_os("HSTN_HOME"),
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+        user_home(),
+        &[".cache", "hstn"],
     )
 }
 
-pub(crate) fn resolve_home(
+pub fn cargo_home() -> io::Result<PathBuf> {
+    resolve_home_dir(
+        "CARGO_HOME",
+        std::env::var_os("CARGO_HOME"),
+        user_home(),
+        &[".cargo"],
+    )
+}
+
+fn user_home() -> Option<OsString> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+}
+
+pub(crate) fn resolve_home_dir(
+    name: &str,
     explicit: Option<OsString>,
     user_home: Option<OsString>,
+    fallback: &[&str],
 ) -> io::Result<PathBuf> {
     if let Some(home) = explicit.filter(|value| !value.is_empty()) {
         return std::path::absolute(home);
@@ -125,10 +179,12 @@ pub(crate) fn resolve_home(
     let base = user_home.filter(|value| !value.is_empty()).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "HSTN_HOME is unset and no user home directory is available",
+            format!("{name} is unset and no user home directory is available"),
         )
     })?;
-    std::path::absolute(PathBuf::from(base).join(".cache").join("hstn"))
+    let mut dir = PathBuf::from(base);
+    dir.extend(fallback);
+    std::path::absolute(dir)
 }
 
 pub fn resolve_compiler_driver(shim_exe: &Path) -> io::Result<PathBuf> {
@@ -142,15 +198,18 @@ pub(crate) fn select_compiler_driver(
     let (driver, origin) = match explicit.filter(|value| !value.is_empty()) {
         Some(path) => (std::path::absolute(path)?, RUSTC_DRIVER_VAR),
         None => {
-            let dir = std::path::absolute(shim_exe)?
-                .parent()
-                .map(Path::to_path_buf)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("{} has no parent directory", shim_exe.display()),
-                    )
-                })?;
+            let shim = fs::canonicalize(shim_exe).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("cannot canonicalize {}: {err}", shim_exe.display()),
+                )
+            })?;
+            let dir = shim.parent().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{} has no parent directory", shim.display()),
+                )
+            })?;
             (
                 dir.join(format!("hstn-rustc-driver{}", std::env::consts::EXE_SUFFIX)),
                 "sibling",

@@ -111,7 +111,10 @@ fn remote_http_cas_shares_across_isolated_local_homes_and_verifies_offline() {
             "Cargo.toml",
             "[package]\nname = \"rem_live\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[profile.dev]\ndebug = 0\n",
         ),
-        ("src/main.rs", "fn main() { println!(\"remote-live-ok\"); }\n"),
+        (
+            "src/main.rs",
+            "fn main() { println!(\"remote-live-ok\"); }\n",
+        ),
     ];
 
     let h_a = CompatHarness::new("rem-live-a");
@@ -254,12 +257,18 @@ fn debug_line_tables_matches_stock_and_shares_on_linux_elf() {
 
     let ra = h.run_cargo_hstn(&a, &ta, &["build"], no_inc);
     assert!(ra.success, "{}", ra.stderr);
-    assert_eq!(h.run_exe(&exe_path(&ta, "debug", "dbg_demo"), &[]).stdout, stock_out);
+    assert_eq!(
+        h.run_exe(&exe_path(&ta, "debug", "dbg_demo"), &[]).stdout,
+        stock_out
+    );
 
     h.clear_run_log();
     let rb = h.run_cargo_hstn(&b, &tb, &["build"], no_inc);
     assert!(rb.success, "{}", rb.stderr);
-    assert_eq!(h.run_exe(&exe_path(&tb, "debug", "dbg_demo"), &[]).stdout, stock_out);
+    assert_eq!(
+        h.run_exe(&exe_path(&tb, "debug", "dbg_demo"), &[]).stdout,
+        stock_out
+    );
 
     #[cfg(target_os = "linux")]
     {
@@ -272,7 +281,9 @@ fn debug_line_tables_matches_stock_and_shares_on_linux_elf() {
         let bin_bytes = fs::read(exe_path(&tb, "debug", "dbg_demo")).unwrap();
         let ta_bytes = ta.to_string_lossy().as_bytes().to_vec();
         assert!(
-            !bin_bytes.windows(ta_bytes.len()).any(|w| w == ta_bytes.as_slice()),
+            !bin_bytes
+                .windows(ta_bytes.len())
+                .any(|w| w == ta_bytes.as_slice()),
             "replayed Linux ELF binary must not leak checkout A target path"
         );
     }

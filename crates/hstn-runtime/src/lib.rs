@@ -1,5 +1,6 @@
 mod config;
 pub mod digest_cache;
+mod events;
 pub mod leases;
 pub mod oracle;
 mod protocol;
@@ -11,15 +12,17 @@ pub mod singleflight;
 pub mod store;
 
 pub use config::{
-    configured_cap_bytes, configured_min_free_disk_bytes, hstn_home, parse_byte_size,
-    resolve_compiler_driver,
+    cargo_home, configured_auto_gc, configured_cap_bytes, configured_fast_linker,
+    configured_min_free_disk_bytes, configured_no_reuse, configured_tail_threads, hstn_home,
+    parse_byte_size, resolve_compiler_driver,
 };
 pub use digest_cache::DigestCache;
+pub use events::RunEvent;
 pub use leases::{LeaseGuard, LeaseTable, RssStore, live_host_budget};
 pub use oracle::{FsOracle, RootBindings, hash_tree};
 pub use protocol::BearerToken;
 pub use remote::{RemoteCas, RemoteConfig, RemoteEndpoint, RemoteHealth, RemoteHost};
-pub use script::{ScriptEntry, ScriptKey, ScriptOutput, ScriptResult};
+pub use script::{ScriptEntry, ScriptKey, ScriptOutput, ScriptResult, WatchDigest};
 pub use server::{CasServerConfig, RunningCasServer, serve_cas_blocking, spawn_cas_server};
 pub use session::{
     SessionForkRecord, crate_dir_has_active_lock, find_updated_crate_dir, has_active_unit_lock,
@@ -39,7 +42,7 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::io::{Read as _, Write as _};
-    use std::net::{SocketAddr, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
@@ -48,9 +51,9 @@ mod tests {
 
     use hstn_core::{
         AdmissionDecision, AdmissionRequest, ArchiveMember, ArgToken, Body, Budget,
-        CanonicalHasher, CrateType, Digest, ExternMap, Generation, Interface, MemoryPressure,
-        Phase, ProbeId, ProbeSpec, RPath, Read, Root, RssKey, Session, TargetKind, UnitSpec,
-        Warmth,
+        CanonicalHasher, CrateType, Digest, ExternMap, Generation, MemberKind, MemoryPressure,
+        PackageIdentity, Phase, ProbeId, ProbeSpec, RPath, Read, Root, RssKey, Session, TargetKind,
+        UnitSpec, Warmth,
     };
 
     use super::*;
@@ -66,6 +69,10 @@ mod tests {
     fn sample_unit(pkg: &str, kind: TargetKind) -> UnitSpec {
         UnitSpec {
             pkg: pkg.into(),
+            package: PackageIdentity::Cargo {
+                name: pkg.into(),
+                version: "0.1.0".into(),
+            },
             target_kind: kind,
             demanded_crate_types: [CrateType::Rlib].into_iter().collect(),
             profile: "dev".into(),
@@ -90,16 +97,14 @@ mod tests {
         Generation {
             probe,
             reads: vec![],
-            interface: Interface { rmeta },
             body: Body {
                 members: vec![ArchiveMember {
                     name: "lib.rmeta".into(),
                     digest: rmeta,
+                    kind: MemberKind::Data,
                 }],
             },
             diagnostics,
-            session: None,
-            debug_roots: vec![],
         }
     }
 
@@ -137,10 +142,8 @@ mod tests {
         fs::write(ws.join("src/lib.rs"), b"pub fn answer() -> u32 { 42 }\n").unwrap();
 
         let store = CasStore::open(dir.join("store")).unwrap();
-        let rmeta = store.put_bytes(b"rmeta-bytes").unwrap();
         let obj = store.put_bytes(b"obj-bytes").unwrap();
         let diag = store.put_bytes(b"").unwrap();
-        let dbg_root = store.put_bytes(b"dbg-root-bytes").unwrap();
 
         let src_rpath = RPath::from_utf8(Root::Ws, "src/lib.rs").unwrap();
         let absent_rpath = RPath::from_utf8(Root::Ws, "src/extra.rs").unwrap();
@@ -174,16 +177,14 @@ mod tests {
                     digest: bindings.root_value_digest(Root::Ws).unwrap(),
                 },
             ],
-            interface: Interface { rmeta },
             body: Body {
                 members: vec![ArchiveMember {
                     name: "cgu.0.o".into(),
                     digest: obj,
+                    kind: MemberKind::Data,
                 }],
             },
             diagnostics: diag,
-            session: None,
-            debug_roots: vec![dbg_root],
         };
         let matching = generation_with_env("set", set_name, Some(set_digest));
         let unset_matching = generation_with_env("unset", unset_name, None);
@@ -397,14 +398,12 @@ mod tests {
 
         let lib_req = AdmissionRequest {
             unit: lib_unit,
-            package_family: "monolith".into(),
             phase: Phase::Front,
             predicted_bytes: 6 << 30,
             threads: 1,
         };
         let test_req = AdmissionRequest {
             unit: test_unit,
-            package_family: "monolith".into(),
             phase: Phase::Front,
             predicted_bytes: 7 << 30,
             threads: 1,
@@ -424,9 +423,7 @@ mod tests {
         let warm_key = RssKey {
             unit: test_unit,
             phase: Phase::Front,
-            warmth: Warmth::Warm {
-                dirty_cgu_bucket: 1,
-            },
+            warmth: Warmth::Warm,
         };
         let link_key = RssKey {
             unit: lib_unit,
@@ -443,7 +440,6 @@ mod tests {
         let dg = store.put_bytes(b"dg").unwrap();
         let qc = store.put_bytes(b"qc").unwrap();
         let sess = Session {
-            base: None,
             depgraph: dg,
             qcache: qc,
             products: vec![],
@@ -614,7 +610,6 @@ mod tests {
         let dg = store.put_bytes(b"session-dg").unwrap();
         let qc = store.put_bytes(b"session-qc").unwrap();
         let sess = Session {
-            base: None,
             depgraph: dg,
             qcache: qc,
             products: vec![digest],
@@ -644,12 +639,9 @@ mod tests {
 
         let entry = ScriptEntry {
             files: vec![
-                ("$WS/build.rs".into(), digest(0x44).to_hex()),
-                (
-                    "$WS/assets".into(),
-                    format!("dir:{}", digest(0x55).to_hex()),
-                ),
-                ("$WS/gone".into(), "missing".into()),
+                ("$WS/build.rs".into(), WatchDigest::File(digest(0x44))),
+                ("$WS/assets".into(), WatchDigest::Dir(digest(0x55))),
+                ("$WS/gone".into(), WatchDigest::Missing),
             ],
             env: vec![
                 ("CC".into(), Some("$WS/bin/cc".into())),
@@ -769,10 +761,7 @@ mod tests {
 
         let old_gen_blob = store.put_bytes(&vec![0x33; 32 * 1024]).unwrap();
         let old_diag = store.put_bytes(b"old-diag").unwrap();
-        let old_gen = Generation {
-            session: Some(sid),
-            ..rlib_generation(sample_probe("old_crate"), old_gen_blob, old_diag)
-        };
+        let old_gen = rlib_generation(sample_probe("old_crate"), old_gen_blob, old_diag);
         store.publish_generation(&old_gen).unwrap();
 
         thread::sleep(Duration::from_millis(30));
@@ -888,7 +877,6 @@ mod tests {
     #[test]
     fn remote_cas_file_and_http_round_trip_singleflight_and_reject_corruption() {
         use std::collections::HashMap;
-        use std::net::TcpListener;
         use std::sync::Mutex;
 
         let dir = temp_dir("remote-cas");
@@ -903,10 +891,7 @@ mod tests {
             .put_bytes(b"{\"stdout\":\"\",\"stderr\":\"\",\"outputs\":[]}")
             .unwrap();
         let probe = sample_probe("rem_crate");
-        let generation = Generation {
-            session: Some(hstn_core::SessionId(Digest::hash_bytes(b"local-only"))),
-            ..rlib_generation(probe, blob, diag)
-        };
+        let generation = rlib_generation(probe, blob, diag);
         store_a.publish_generation(&generation).unwrap();
 
         let file_url = format!("file://{}", file_remote_dir.display());
@@ -933,7 +918,6 @@ mod tests {
         {
             SingleflightOutcome::Replayed(valid) => {
                 assert_eq!(valid.generation().probe, probe);
-                assert!(valid.generation().session.is_none());
                 assert_eq!(store_b.read_blob(&blob).unwrap(), b"remote-rmeta-payload");
             }
             SingleflightOutcome::Produce(_) => panic!("expected file:// remote CAS hit"),
@@ -1002,7 +986,9 @@ mod tests {
                             let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                             continue;
                         }
-                        if method == "HEAD" {
+                        if method == "GET" && path == "/houston/v1/health" {
+                            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        } else if method == "HEAD" {
                             if let Some(bytes) = db_srv.lock().unwrap().get(&path) {
                                 let hdr = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1185,8 +1171,8 @@ mod tests {
     fn cas_server_keep_alive_atomic_index_parallel_fetch_and_scripts_work() {
         let dir = temp_dir("cas-server");
         let srv = spawn_cas_server(
-            CasServerConfig::new("127.0.0.1:0", dir.join("srv-data"))
-                .with_token(token("warp-secret")),
+            CasServerConfig::new("127.0.0.1:0", dir.join("srv-data"), token("warp-secret"))
+                .unwrap(),
         )
         .unwrap();
 
@@ -1207,7 +1193,6 @@ mod tests {
         let generation = Generation {
             probe,
             reads: vec![],
-            interface: Interface { rmeta: blobs[0] },
             body: Body {
                 members: blobs
                     .iter()
@@ -1215,12 +1200,11 @@ mod tests {
                     .map(|(i, &d)| ArchiveMember {
                         name: format!("m{i}.o"),
                         digest: d,
+                        kind: MemberKind::Data,
                     })
                     .collect(),
             },
             diagnostics: diag,
-            session: None,
-            debug_roots: vec![],
         };
         store_a.publish_generation(&generation).unwrap();
 
@@ -1245,7 +1229,10 @@ mod tests {
             stderr: String::new(),
         };
         let script_entry = ScriptEntry {
-            files: vec![("$WS/build.rs".into(), Digest::hash_bytes(b"build").to_hex())],
+            files: vec![(
+                "$WS/build.rs".into(),
+                WatchDigest::File(Digest::hash_bytes(b"build")),
+            )],
             env: vec![("CC".into(), None)],
             scan: None,
             pinned: vec![],
@@ -1302,8 +1289,8 @@ mod tests {
     fn cas_server_rejects_before_reading_any_body_byte() {
         let dir = temp_dir("cas-server-auth-order");
         let srv = spawn_cas_server(
-            CasServerConfig::new("127.0.0.1:0", dir.join("srv-data"))
-                .with_token(token("warp-secret")),
+            CasServerConfig::new("127.0.0.1:0", dir.join("srv-data"), token("warp-secret"))
+                .unwrap(),
         )
         .unwrap();
         let blob_hex = Digest::hash_bytes(b"never-sent").to_hex();
@@ -1374,8 +1361,10 @@ mod tests {
     #[test]
     fn cas_server_evicts_a_truncated_blob_on_get_and_accepts_its_replacement() {
         let dir = temp_dir("cas-server-verify");
-        let srv =
-            spawn_cas_server(CasServerConfig::new("127.0.0.1:0", dir.join("srv-data"))).unwrap();
+        let srv = spawn_cas_server(
+            CasServerConfig::new("127.0.0.1:0", dir.join("srv-data"), None).unwrap(),
+        )
+        .unwrap();
         let store = CasStore::open(dir.join("home")).unwrap();
         let payload = vec![0x5C; 64 * 1024];
         let blob = store.put_bytes(&payload).unwrap();
@@ -1602,7 +1591,6 @@ mod tests {
         assert!(delta_path.is_file());
 
         let sess = Session {
-            base: None,
             depgraph: b1,
             qcache: b2,
             products: vec![],
@@ -1795,6 +1783,18 @@ mod tests {
             "{write_err}"
         );
 
+        for setting in [&config::NO_REUSE, &config::FAST_LINKER, &config::AUTO_GC] {
+            assert_eq!(setting.parse(os("1")).unwrap(), Some(true));
+            assert_eq!(setting.parse(os("0")).unwrap(), Some(false));
+            assert!(setting.parse(os("on")).is_err());
+        }
+        assert_eq!(config::TAIL_THREADS.parse(os("1")).unwrap(), Some(1));
+        assert_eq!(config::TAIL_THREADS.parse(os("16")).unwrap(), Some(16));
+        for raw in ["0", "17", "many"] {
+            let err = config::TAIL_THREADS.parse(os(raw)).unwrap_err();
+            assert!(err.to_string().contains("HSTN_TAIL_THREADS"), "{err}");
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
@@ -1808,19 +1808,27 @@ mod tests {
 
     #[test]
     fn hstn_home_is_always_absolute_and_never_guesses_a_base() {
-        let explicit =
-            config::resolve_home(Some("relative/home".into()), Some("/users/x".into())).unwrap();
-        assert!(explicit.is_absolute());
-        assert!(explicit.ends_with("relative/home"));
+        let resolve = |explicit: Option<&str>, user: &str| {
+            config::resolve_home_dir(
+                "HSTN_HOME",
+                explicit.map(OsString::from),
+                Some(user.into()),
+                &[".cache", "hstn"],
+            )
+        };
+        let explicit = resolve(Some("relative/home"), "/users/x").unwrap();
+        assert_eq!(explicit, std::path::absolute("relative/home").unwrap());
 
-        let derived =
-            config::resolve_home(Some(OsString::new()), Some("relative-user".into())).unwrap();
-        assert!(derived.is_absolute());
-        assert!(derived.ends_with("relative-user/.cache/hstn"));
+        let derived = resolve(Some(""), "relative-user").unwrap();
+        assert_eq!(
+            derived,
+            std::path::absolute("relative-user/.cache/hstn").unwrap()
+        );
 
-        let missing = config::resolve_home(None, Some(OsString::new())).unwrap_err();
+        let missing = resolve(None, "").unwrap_err();
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
         assert!(hstn_home().unwrap().is_absolute());
+        assert!(cargo_home().unwrap().is_absolute());
     }
 
     #[test]
@@ -1838,15 +1846,29 @@ mod tests {
         let missing = config::select_compiler_driver(None, &shim).unwrap_err();
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
 
+        fs::write(&shim, b"shim").unwrap();
+        let missing = config::select_compiler_driver(None, &shim).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+
         fs::write(&sibling, b"driver").unwrap();
+        let canonical_sibling = fs::canonicalize(&sibling).unwrap();
         assert_eq!(
             config::select_compiler_driver(None, &shim).unwrap(),
-            sibling
+            canonical_sibling
         );
         assert_eq!(
             config::select_compiler_driver(Some(OsString::new()), &shim).unwrap(),
-            sibling
+            canonical_sibling
         );
+        #[cfg(unix)]
+        {
+            let linked_shim = elsewhere.join("hstn-rustc");
+            std::os::unix::fs::symlink(&shim, &linked_shim).unwrap();
+            assert_eq!(
+                config::select_compiler_driver(None, &linked_shim).unwrap(),
+                canonical_sibling
+            );
+        }
 
         let dangling =
             config::select_compiler_driver(Some(custom.clone().into()), &shim).unwrap_err();
@@ -1861,6 +1883,249 @@ mod tests {
             config::select_compiler_driver(Some(custom.clone().into()), &shim).unwrap(),
             custom
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn rendezvous_index_reads(upstream: SocketAddr) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reads = Arc::new(Barrier::new(2));
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                let mut client = client.unwrap();
+                let reads = Arc::clone(&reads);
+                thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (head, body) = loop {
+                        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&request[..end]).into_owned();
+                            let length = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("Content-Length: "))
+                                .map_or(0, |value| value.parse::<usize>().unwrap());
+                            if request.len() >= end + 4 + length {
+                                break (head, request[end + 4..].to_vec());
+                            }
+                        }
+                        let read = client.read(&mut chunk).unwrap();
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&chunk[..read]);
+                    };
+                    let forwarded: Vec<&str> = head
+                        .split("\r\n")
+                        .filter(|line| !line.starts_with("Connection:"))
+                        .chain(["Connection: close", "", ""])
+                        .collect();
+                    let mut server = TcpStream::connect(upstream).unwrap();
+                    server.write_all(forwarded.join("\r\n").as_bytes()).unwrap();
+                    server.write_all(&body).unwrap();
+                    let mut response = Vec::new();
+                    server.read_to_end(&mut response).unwrap();
+                    if head.starts_with("GET ") && head.contains("/index ") {
+                        reads.wait();
+                    }
+                    let _ = client.write_all(&response);
+                });
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn interleaved_http_writers_both_stay_among_the_fetched_index_entries() {
+        let dir = temp_dir("interleaved-writers");
+        let data = dir.join("srv-data");
+        let srv =
+            spawn_cas_server(CasServerConfig::new("127.0.0.1:0", &data, None).unwrap()).unwrap();
+        let store = CasStore::open(dir.join("home")).unwrap();
+        let probe = sample_probe("interleaved");
+        let generation = |tag: &str| {
+            let blob = store.put_bytes(tag.as_bytes()).unwrap();
+            let generation = rlib_generation(probe, blob, blob);
+            store.publish_generation(&generation).unwrap();
+            generation
+        };
+        let writer = |url: &str| RemoteCas::new(RemoteConfig::parse_url(url, true, None).unwrap());
+        for tag in ["seed-1", "seed-2", "seed-3"] {
+            writer(&srv.url())
+                .push_generation(&store, &generation(tag))
+                .unwrap();
+        }
+
+        let proxy = format!("http://{}", rendezvous_index_reads(srv.addr()));
+        let racers = [generation("writer-a"), generation("writer-b")];
+        thread::scope(|scope| {
+            for racer in &racers {
+                scope.spawn(|| writer(&proxy).push_generation(&store, racer).unwrap());
+            }
+        });
+
+        let probe_hex = probe.0.to_hex();
+        let index_path = data
+            .join("v1/probes")
+            .join(&probe_hex[..2])
+            .join(probe_hex)
+            .join("index");
+        let index = ProbeIndex::parse(&fs::read(index_path).unwrap()).unwrap();
+        let fetched: Vec<Digest> = index.entries().iter().copied().take(4).collect();
+        for racer in &racers {
+            let digest = Digest::hash_bytes(&hstn_core::encode_generation(racer));
+            assert!(fetched.contains(&digest), "{fetched:?}");
+        }
+
+        srv.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blob_installs_stage_in_the_directory_gc_cleans() {
+        let dir = temp_dir("blob-staging");
+        let store = CasStore::open(dir.join("store")).unwrap();
+        let staging = store.root().join("blobs").join(".staging");
+        fs::write(&staging, b"not a directory").unwrap();
+        let needles: [((), Vec<u8>); 0] = [];
+        assert!(store.put_bytes(b"one").is_err());
+        assert!(
+            store
+                .put_verified_blob_bytes(&Digest::hash_bytes(b"two"), b"two")
+                .is_err()
+        );
+        assert!(store.put_bytes_and_scan(b"three", &needles).is_err());
+
+        fs::remove_file(&staging).unwrap();
+        let blob = store.put_bytes(b"one").unwrap();
+        assert!(store.verify_blob(&blob));
+        let orphan = staging.join(".hstn-stage-9999-0-1");
+        fs::write(&orphan, b"interrupted install").unwrap();
+        store.gc(u64::MAX).unwrap();
+        assert!(!orphan.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_gc_runs_only_above_the_cap_plus_a_quarter() {
+        let dir = temp_dir("gc-threshold");
+        let store = CasStore::open(dir.join("store")).unwrap();
+        let blob = store.put_bytes(&[7u8; 1000]).unwrap();
+        assert_eq!(store.gc_if_over_cap(800).unwrap(), None);
+        assert!(store.has_blob(&blob));
+        assert!(store.gc_if_over_cap(799).unwrap().is_some());
+        assert!(!store.has_blob(&blob));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_probe_separates_bad_tokens_from_non_http_listeners() {
+        let dir = temp_dir("health");
+        let srv = spawn_cas_server(
+            CasServerConfig::new("127.0.0.1:0", dir.join("srv-data"), token("right")).unwrap(),
+        )
+        .unwrap();
+        let health = |url: &str, secret: &str| {
+            RemoteCas::new(RemoteConfig::parse_url(url, false, token(secret)).unwrap())
+                .probe_health()
+        };
+        let prefixed = format!("{}/team/cache", srv.url());
+        assert_eq!(health(&prefixed, "right"), RemoteHealth::Reachable);
+        assert_eq!(health(&prefixed, "wrong"), RemoteHealth::Unauthorized);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let banner = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 1024]);
+            let _ = stream.write_all(b"SSH-2.0-not-http\r\n\r\n");
+        });
+        assert_eq!(health(&banner, "right"), RemoteHealth::Unreachable);
+
+        srv.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serving_beyond_loopback_requires_a_token() {
+        let config = |bind: &str, secret| CasServerConfig::new(bind, "unused", secret);
+        for bind in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0"] {
+            let denied = config(bind, None).err().unwrap();
+            assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        assert!(config("127.0.0.1:0", None).is_ok());
+        assert!(config("[::1]:0", None).is_ok());
+        assert!(config("0.0.0.0:0", token("secret")).is_ok());
+    }
+
+    #[test]
+    fn watch_digests_accept_only_their_wire_forms() {
+        let digest = Digest::hash_bytes(b"watched");
+        for watch in [
+            WatchDigest::File(digest),
+            WatchDigest::Dir(digest),
+            WatchDigest::Missing,
+        ] {
+            assert_eq!(WatchDigest::parse(&watch.encode()), Some(watch));
+        }
+        let shouted = digest.to_hex().to_uppercase();
+        for raw in ["", "garbage", "dir:", "dir:missing", "Missing", &shouted] {
+            assert_eq!(WatchDigest::parse(raw), None, "{raw:?}");
+        }
+        let entry = format!(
+            r#"{{"env":[],"files":[["$WS/a","garbage"]],"pinned":[],"result":"{}","scan":null}}"#,
+            digest.to_hex()
+        );
+        assert!(ScriptEntry::parse(entry.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn run_events_round_trip_through_the_log() {
+        let events = [
+            (RunEvent::Probe, "probe"),
+            (RunEvent::Hit("a".into()), "hit a"),
+            (RunEvent::Miss("a".into()), "miss a"),
+            (RunEvent::ForkHit("a".into()), "fork-hit a"),
+            (RunEvent::ScriptHit("a-b".into()), "script-hit a-b"),
+            (RunEvent::ScriptMiss("a-b".into()), "script-miss a-b"),
+            (
+                RunEvent::Private {
+                    crate_name: "a".into(),
+                    reason: "store-error".into(),
+                },
+                "private a store-error",
+            ),
+            (
+                RunEvent::Unleased {
+                    crate_name: "a".into(),
+                    reason: "sysctl hw.memsize failed".into(),
+                },
+                "unleased a sysctl hw.memsize failed",
+            ),
+        ];
+        let dir = temp_dir("run-events");
+        let log = dir.join("run.log");
+        for (event, line) in &events {
+            assert_eq!(event.encode(), *line);
+            event.append(&log).unwrap();
+        }
+        let parsed: Vec<_> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| RunEvent::parse(line).unwrap())
+            .collect();
+        assert_eq!(parsed, events.map(|(event, _)| event));
+
+        let wrapped = RunEvent::Private {
+            crate_name: "a".into(),
+            reason: "first\nhit forged".into(),
+        };
+        assert_eq!(wrapped.encode(), "private a first hit forged");
+        for line in ["", "hit", "hit ", "hit a b", "unknown a"] {
+            assert_eq!(RunEvent::parse(line), None, "{line:?}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

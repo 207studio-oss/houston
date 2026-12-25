@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,32 +18,35 @@ const MAX_REQUESTS_PER_CONN: usize = 1024;
 
 #[derive(Clone)]
 pub struct CasServerConfig {
-    pub bind: String,
-    pub dir: PathBuf,
-    pub token: Option<BearerToken>,
-    pub max_body_bytes: usize,
+    bind: Vec<SocketAddr>,
+    dir: PathBuf,
+    token: Option<BearerToken>,
 }
 
 impl CasServerConfig {
-    pub fn new(bind: impl Into<String>, dir: impl Into<PathBuf>) -> Self {
-        Self {
-            bind: bind.into(),
-            dir: dir.into(),
-            token: None,
-            max_body_bytes: MAX_BLOB_BYTES,
+    pub fn new(
+        bind: &str,
+        dir: impl Into<PathBuf>,
+        token: Option<BearerToken>,
+    ) -> io::Result<Self> {
+        let addrs: Vec<SocketAddr> = bind.to_socket_addrs()?.collect();
+        if token.is_none() && addrs.iter().any(|addr| !addr.ip().is_loopback()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to serve on non-loopback address {bind} without a token"),
+            ));
         }
-    }
-
-    pub fn with_token(mut self, token: Option<BearerToken>) -> Self {
-        self.token = token;
-        self
+        Ok(Self {
+            bind: addrs,
+            dir: dir.into(),
+            token,
+        })
     }
 }
 
 struct ServerState {
     dir: PathBuf,
     token: Option<BearerToken>,
-    max_body_bytes: usize,
     index_lock: Mutex<()>,
     active_conns: AtomicUsize,
 }
@@ -87,7 +90,7 @@ impl Drop for RunningCasServer {
 
 pub fn spawn_cas_server(config: CasServerConfig) -> io::Result<RunningCasServer> {
     fs::create_dir_all(&config.dir)?;
-    let listener = TcpListener::bind(&config.bind)?;
+    let listener = TcpListener::bind(config.bind.as_slice())?;
     let addr = listener.local_addr()?;
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -95,7 +98,6 @@ pub fn spawn_cas_server(config: CasServerConfig) -> io::Result<RunningCasServer>
     let state = Arc::new(ServerState {
         dir: config.dir,
         token: config.token,
-        max_body_bytes: config.max_body_bytes,
         index_lock: Mutex::new(()),
         active_conns: AtomicUsize::new(0),
     });
@@ -111,7 +113,7 @@ pub fn spawn_cas_server(config: CasServerConfig) -> io::Result<RunningCasServer>
 
 pub fn serve_cas_blocking(config: CasServerConfig) -> io::Result<()> {
     fs::create_dir_all(&config.dir)?;
-    let listener = TcpListener::bind(&config.bind)?;
+    let listener = TcpListener::bind(config.bind.as_slice())?;
     let addr = listener.local_addr()?;
     eprintln!(
         "hstn serve: listening on http://{addr} (dir={}, auth={})",
@@ -126,7 +128,6 @@ pub fn serve_cas_blocking(config: CasServerConfig) -> io::Result<()> {
     let state = Arc::new(ServerState {
         dir: config.dir,
         token: config.token,
-        max_body_bytes: config.max_body_bytes,
         index_lock: Mutex::new(()),
         active_conns: AtomicUsize::new(0),
     });
@@ -305,7 +306,7 @@ impl<'a> RequestHead<'a> {
         }
         let target = Target::parse(&state.dir, self.target).ok_or((404, "Not Found"))?;
         let op = target.op(self.method).ok_or((405, "Method Not Allowed"))?;
-        if self.content_length > state.max_body_bytes {
+        if self.content_length > MAX_BLOB_BYTES {
             return Err((413, "Payload Too Large"));
         }
         Ok(op)
@@ -422,7 +423,7 @@ fn execute(
             let Ok(object) = VerifiedBytes::check(&digest, body) else {
                 return write_response(stream, 400, "Digest Mismatch", &[], keep_alive);
             };
-            match object.install(&path) {
+            match object.install_beside(&path) {
                 Ok(true) => write_response(stream, 201, "Created", &[], keep_alive),
                 Ok(false) => write_response(stream, 200, "OK", &[], keep_alive),
                 Err(_) => write_response(stream, 500, "Internal Server Error", &[], keep_alive),

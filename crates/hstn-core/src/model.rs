@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::digest::{CanonicalHasher, Digest};
 use crate::path::{ArgToken, RPath, Root};
 
-pub const SCHEMA_VERSION: &str = "hstn-3";
+pub const SCHEMA_VERSION: &str = "hstn-4";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -11,10 +11,7 @@ pub enum TargetKind {
     Lib = 0,
     Bin = 1,
     Test = 2,
-    Example = 3,
-    Bench = 4,
     BuildScript = 5,
-    ProcMacro = 6,
 }
 
 impl TargetKind {
@@ -54,8 +51,33 @@ pub struct ProbeId(pub Digest);
 pub struct SessionId(pub Digest);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackageIdentity {
+    Cargo { name: String, version: String },
+    Raw { metadata: Option<String> },
+}
+
+impl PackageIdentity {
+    fn hash_into(&self, hasher: &mut CanonicalHasher) {
+        match self {
+            PackageIdentity::Cargo { name, version } => {
+                hasher.u8(0).str(name).str(version);
+            }
+            PackageIdentity::Raw { metadata: None } => {
+                hasher.u8(1).u8(0);
+            }
+            PackageIdentity::Raw {
+                metadata: Some(metadata),
+            } => {
+                hasher.u8(1).u8(1).str(metadata);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnitSpec {
     pub pkg: String,
+    pub package: PackageIdentity,
     pub target_kind: TargetKind,
     pub demanded_crate_types: BTreeSet<CrateType>,
     pub profile: String,
@@ -65,9 +87,10 @@ pub struct UnitSpec {
 
 impl UnitSpec {
     pub fn unit_id(&self) -> UnitId {
-        let mut h = CanonicalHasher::new("hstn-unit-v2");
-        h.str(&self.pkg)
-            .u8(self.target_kind.as_u8())
+        let mut h = CanonicalHasher::new("hstn-unit-v3");
+        h.str(&self.pkg);
+        self.package.hash_into(&mut h);
+        h.u8(self.target_kind.as_u8())
             .u64(self.demanded_crate_types.len() as u64);
         for ct in &self.demanded_crate_types {
             h.u8(ct.as_u8());
@@ -154,14 +177,33 @@ impl Read {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Interface {
-    pub rmeta: Digest,
+#[repr(u8)]
+pub enum MemberKind {
+    Data = 0,
+    Text = 1,
+    Executable = 2,
+}
+
+impl MemberKind {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Data),
+            1 => Some(Self::Text),
+            2 => Some(Self::Executable),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveMember {
     pub name: String,
     pub digest: Digest,
+    pub kind: MemberKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,7 +213,6 @@ pub struct Body {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
-    pub base: Option<SessionId>,
     pub depgraph: Digest,
     pub qcache: Digest,
     pub products: Vec<Digest>,
@@ -179,9 +220,8 @@ pub struct Session {
 
 impl Session {
     pub fn id(&self) -> SessionId {
-        let mut h = CanonicalHasher::new("hstn-session-v2");
-        h.opt_digest(self.base.as_ref().map(|b| &b.0))
-            .digest(&self.depgraph)
+        let mut h = CanonicalHasher::new("hstn-session-v3");
+        h.digest(&self.depgraph)
             .digest(&self.qcache)
             .u64(self.products.len() as u64);
         for p in &self.products {
@@ -195,11 +235,8 @@ impl Session {
 pub struct Generation {
     pub probe: ProbeId,
     pub reads: Vec<Read>,
-    pub interface: Interface,
     pub body: Body,
     pub diagnostics: Digest,
-    pub session: Option<SessionId>,
-    pub debug_roots: Vec<Digest>,
 }
 
 impl Generation {
@@ -213,10 +250,8 @@ impl Generation {
     }
 
     pub fn required_blobs(&self) -> BTreeSet<Digest> {
-        [self.interface.rmeta, self.diagnostics]
-            .into_iter()
+        std::iter::once(self.diagnostics)
             .chain(self.body.members.iter().map(|m| m.digest))
-            .chain(self.debug_roots.iter().copied())
             .collect()
     }
 }

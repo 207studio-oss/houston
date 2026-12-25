@@ -1,10 +1,10 @@
 use std::fmt;
 
 use crate::digest::Digest;
-use crate::model::{ArchiveMember, Body, Generation, Interface, ProbeId, Read, Session, SessionId};
+use crate::model::{ArchiveMember, Body, Generation, MemberKind, ProbeId, Read, Session};
 use crate::path::{RPath, RPathError, Root};
 
-const MAGIC: &[u8; 6] = b"HSTN3\0";
+const MAGIC: &[u8; 6] = b"HSTN4\0";
 const TAG_GENERATION: u8 = 1;
 const TAG_SESSION: u8 = 2;
 
@@ -18,6 +18,7 @@ pub enum CodecError {
     InvalidEnum(u8),
     InvalidPath(RPathError),
     LengthOverflow,
+    EmptyMembers,
 }
 
 impl fmt::Display for CodecError {
@@ -184,6 +185,11 @@ impl<'a> Decoder<'a> {
         RPath::new(root, rel).map_err(CodecError::InvalidPath)
     }
 
+    fn member_kind(&mut self) -> Result<MemberKind, CodecError> {
+        let tag = self.u8()?;
+        MemberKind::from_u8(tag).ok_or(CodecError::InvalidEnum(tag))
+    }
+
     fn read(&mut self) -> Result<Read, CodecError> {
         match self.u8()? {
             0 => Ok(Read::File {
@@ -221,18 +227,13 @@ pub fn encode_generation(generation: &Generation) -> Vec<u8> {
     for r in &generation.reads {
         enc.read(r);
     }
-    enc.digest(&generation.interface.rmeta);
     enc.u32(generation.body.members.len() as u32);
     for m in &generation.body.members {
         enc.str(&m.name);
         enc.digest(&m.digest);
+        enc.u8(m.kind.as_u8());
     }
     enc.digest(&generation.diagnostics);
-    enc.opt_digest(generation.session.as_ref().map(|s| &s.0));
-    enc.u32(generation.debug_roots.len() as u32);
-    for d in &generation.debug_roots {
-        enc.digest(d);
-    }
     enc.finish()
 }
 
@@ -244,39 +245,30 @@ pub fn decode_generation(bytes: &[u8]) -> Result<Generation, CodecError> {
     for _ in 0..read_cnt {
         reads.push(dec.read()?);
     }
-    let interface = Interface {
-        rmeta: dec.digest()?,
-    };
     let member_cnt = dec.u32()? as usize;
+    if member_cnt == 0 {
+        return Err(CodecError::EmptyMembers);
+    }
     let mut members = Vec::with_capacity(member_cnt.min(1024));
     for _ in 0..member_cnt {
         members.push(ArchiveMember {
             name: dec.str()?,
             digest: dec.digest()?,
+            kind: dec.member_kind()?,
         });
     }
     let diagnostics = dec.digest()?;
-    let session = dec.opt_digest()?.map(SessionId);
-    let root_cnt = dec.u32()? as usize;
-    let mut debug_roots = Vec::with_capacity(root_cnt.min(1024));
-    for _ in 0..root_cnt {
-        debug_roots.push(dec.digest()?);
-    }
     dec.finish()?;
     Ok(Generation {
         probe,
         reads,
-        interface,
         body: Body { members },
         diagnostics,
-        session,
-        debug_roots,
     })
 }
 
 pub fn encode_session(session: &Session) -> Vec<u8> {
     let mut enc = Encoder::new(TAG_SESSION);
-    enc.opt_digest(session.base.as_ref().map(|b| &b.0));
     enc.digest(&session.depgraph);
     enc.digest(&session.qcache);
     enc.u32(session.products.len() as u32);
@@ -288,7 +280,6 @@ pub fn encode_session(session: &Session) -> Vec<u8> {
 
 pub fn decode_session(bytes: &[u8]) -> Result<Session, CodecError> {
     let mut dec = Decoder::new(bytes, TAG_SESSION)?;
-    let base = dec.opt_digest()?.map(SessionId);
     let depgraph = dec.digest()?;
     let qcache = dec.digest()?;
     let count = dec.u32()? as usize;
@@ -298,7 +289,6 @@ pub fn decode_session(bytes: &[u8]) -> Result<Session, CodecError> {
     }
     dec.finish()?;
     Ok(Session {
-        base,
         depgraph,
         qcache,
         products,

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::env::consts::EXE_SUFFIX;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -9,17 +9,21 @@ use std::time::SystemTime;
 
 use hstn_core::{CanonicalHasher, Digest};
 use hstn_runtime::{
-    CasStore, DigestCache, RemoteCas, ScriptEntry, ScriptKey, ScriptOutput, ScriptResult,
-    hash_file_streaming, hash_tree,
+    CasStore, DigestCache, RemoteCas, RunEvent, ScriptEntry, ScriptKey, ScriptOutput, ScriptResult,
+    WatchDigest, cargo_home, hash_file_streaming, hash_tree,
 };
 use hstn_sys::{
     FileLock, host_profile, install_new_inode_atomic, is_executable_file, path_to_os_bytes,
     unique_staging_path, walk_regular_files,
 };
 
+use crate::freshness::{changed_since, start_marker};
+use crate::paths::{find_target_root, strip_verbatim};
+use crate::settings::Settings;
+use crate::tools::hash_c_toolchain;
 use crate::{EXIT_FAILURE, EXIT_SUCCESS, child_exit_code};
 
-const KEY_VERSION: &str = "hstn.buildscript.v2";
+const KEY_VERSION: &str = "hstn.buildscript.v3";
 const REAL_TAG: &str = ".hstn-real";
 const EXIT_NOT_EXECUTED: i32 = 127;
 
@@ -140,16 +144,6 @@ pub fn install_trampoline(exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn log_script_event(kind: &str, pkg: &str) {
-    if let Some(path) = std::env::var_os("HSTN_RUN_LOG")
-        && !path.is_empty()
-        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
-    {
-        let line = format!("{kind} {pkg}\n");
-        let _ = f.write_all(line.as_bytes());
-    }
-}
-
 fn set_by_cargo(var: &str) -> bool {
     CARGO_EXACT.contains(&var) || CARGO_PREFIXES.iter().any(|p| var.starts_with(p))
 }
@@ -163,24 +157,6 @@ fn is_toolchain_env(var: &str) -> bool {
         bare.strip_prefix(t)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
     })
-}
-
-fn cargo_home() -> Option<PathBuf> {
-    std::env::var_os("CARGO_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(|h| PathBuf::from(h).join(".cargo"))
-        })
-}
-
-fn find_target_root(start: &Path) -> Option<PathBuf> {
-    start
-        .ancestors()
-        .find(|a| a.join("CACHEDIR.TAG").is_file())
-        .map(Path::to_path_buf)
 }
 
 fn is_vcs_or_target(dir: &Path) -> bool {
@@ -199,21 +175,40 @@ fn hash_pkg_tree(root: &Path) -> io::Result<Digest> {
     Ok(h.finalize())
 }
 
-fn hash_watch_path(path: &Path) -> io::Result<String> {
+fn hash_watch_path(path: &Path) -> io::Result<WatchDigest> {
     match fs::metadata(path) {
-        Ok(m) if m.is_dir() => Ok(format!("dir:{}", hash_tree(path)?.to_hex())),
-        Ok(_) => Ok(hash_file_streaming(path)?.to_hex()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok("missing".to_string()),
+        Ok(m) if m.is_dir() => Ok(WatchDigest::Dir(hash_tree(path)?)),
+        Ok(_) => Ok(WatchDigest::File(hash_file_streaming(path)?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(WatchDigest::Missing),
         Err(e) => Err(e),
     }
 }
 
-fn strip_verbatim(s: &str) -> Option<String> {
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        Some(format!(r"\\{rest}"))
-    } else {
-        s.strip_prefix(r"\\?\").map(String::from)
+fn ensure_untouched(
+    path: &Path,
+    marker: SystemTime,
+    skip: &dyn Fn(&Path) -> bool,
+) -> io::Result<()> {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if changed_since(&meta, marker)? {
+        return Err(io::Error::other(format!(
+            "input modified during script run: {}",
+            path.display()
+        )));
     }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let child = entry?.path();
+            if !(child.is_dir() && skip(&child)) {
+                ensure_untouched(&child, marker, skip)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn push_unique_pair(pairs: &mut Vec<(String, &'static str)>, s: String, tok: &'static str) {
@@ -319,17 +314,6 @@ impl RootMap {
             .find(|(t, _)| *t == tok)
             .map(|(_, s)| s.as_str())
     }
-
-    #[cfg(test)]
-    fn baked_tokens(&self, bytes: &[u8]) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        for (tok, needle) in &self.baked_needles {
-            if !out.contains(tok) && memchr::memmem::find(bytes, needle).is_some() {
-                out.push(*tok);
-            }
-        }
-        out
-    }
 }
 
 struct BuildScriptRun {
@@ -347,7 +331,7 @@ impl BuildScriptRun {
         let real = find_real_executable(argv0)?;
         let out_dir = PathBuf::from(std::env::var_os("OUT_DIR")?);
         let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
-        let cargo = cargo_home()?;
+        let cargo = cargo_home().ok()?;
         let target = find_target_root(&out_dir)?;
         let pkg_name = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "build_script".into());
         let path_package = !manifest.starts_with(&cargo);
@@ -374,7 +358,7 @@ impl BuildScriptRun {
         for a in &self.args {
             h.str(&self.roots.normalize(&a.to_string_lossy()));
         }
-        let identity = if let Some(cargo) = cargo_home()
+        let identity = if let Ok(cargo) = cargo_home()
             && let Ok(rel) = self.manifest.strip_prefix(&cargo)
         {
             format!("registry:{}", rel.display())
@@ -401,6 +385,7 @@ impl BuildScriptRun {
             }
             h.str(&self.roots.normalize(&v));
         }
+        hash_c_toolchain(&mut h, &self.manifest, digest_cache).map_err(io::Error::other)?;
         Ok(ScriptKey(h.finalize()))
     }
 
@@ -454,12 +439,13 @@ impl BuildScriptRun {
         &self,
         store: &CasStore,
         key: ScriptKey,
-        started: SystemTime,
+        marker: SystemTime,
         stdout: &str,
         stderr: &str,
     ) -> io::Result<Option<ScriptEntry>> {
         let mut files = Vec::new();
         let mut env = Vec::new();
+        let mut watched = Vec::new();
         for line in stdout.lines() {
             let Some(directive) = line
                 .strip_prefix("cargo::")
@@ -469,13 +455,8 @@ impl BuildScriptRun {
             };
             if let Some(p) = directive.strip_prefix("rerun-if-changed=") {
                 let abs = self.roots.resolve(p);
-                if fs::metadata(&abs)
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t >= started)
-                {
-                    return Err(io::Error::other("input modified during script run"));
-                }
                 files.push((self.roots.normalize(p), hash_watch_path(&abs)?));
+                watched.push(abs);
             } else if let Some(name) = directive.strip_prefix("rerun-if-env-changed=") {
                 match std::env::var(name) {
                     Ok(v) => env.push((name.to_string(), Some(self.roots.normalize(&v)))),
@@ -483,6 +464,14 @@ impl BuildScriptRun {
                     Err(e) => return Err(io::Error::other(e)),
                 }
             }
+        }
+
+        let scan = self.scan()?;
+        for path in &watched {
+            ensure_untouched(path, marker, &|_| false)?;
+        }
+        if self.path_package {
+            ensure_untouched(&self.manifest, marker, &is_vcs_or_target)?;
         }
 
         let produced = if self.out_dir.is_dir() {
@@ -517,7 +506,7 @@ impl BuildScriptRun {
         let entry = ScriptEntry {
             files,
             env,
-            scan: self.scan()?,
+            scan,
             pinned: baked
                 .into_iter()
                 .filter_map(|tok| Some((tok.to_string(), self.roots.root_for(tok)?.to_string())))
@@ -607,8 +596,14 @@ fn run_real_passthrough(real: &Path, args: &[OsString]) -> i32 {
     }
 }
 
-pub fn run_trampoline(argv0: &Path, args: Vec<OsString>, home: PathBuf, bundle: Digest) -> i32 {
-    if std::env::var_os("HSTN_NO_REUSE").is_some_and(|v| v == "1") {
+pub fn run_trampoline(
+    argv0: &Path,
+    args: Vec<OsString>,
+    home: PathBuf,
+    bundle: Digest,
+    settings: &Settings,
+) -> i32 {
+    if settings.no_reuse {
         let Some(real) = find_real_executable(argv0) else {
             eprintln!(
                 "hstn: missing real build script next to {}",
@@ -637,35 +632,40 @@ pub fn run_trampoline(argv0: &Path, args: Vec<OsString>, home: PathBuf, bundle: 
             return EXIT_FAILURE;
         }
     };
-    let Ok(store) = CasStore::open(home.clone()) else {
-        log_script_event("script-miss", &run.pkg_name);
-        return run_real_passthrough(&run.real, &run.args);
+    let store = match CasStore::open(home.clone()) {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("hstn: cannot open store {}: {err}", home.display());
+            return EXIT_FAILURE;
+        }
     };
+    let script_hit = || settings.log(RunEvent::ScriptHit(run.pkg_name.clone()));
+    let script_miss = || settings.log(RunEvent::ScriptMiss(run.pkg_name.clone()));
     let digest_cache = DigestCache::open(&home);
     let Ok(key) = run.key(bundle, &digest_cache) else {
-        log_script_event("script-miss", &run.pkg_name);
+        script_miss();
         return run_real_passthrough(&run.real, &run.args);
     };
 
     if try_replay_bs(&run, &store, key) {
-        log_script_event("script-hit", &run.pkg_name);
+        script_hit();
         return EXIT_SUCCESS;
     }
 
     let lock = FileLock::acquire_exclusive(&bs_lock_path(&store, key)).ok();
     if try_replay_bs(&run, &store, key) {
-        log_script_event("script-hit", &run.pkg_name);
+        script_hit();
         return EXIT_SUCCESS;
     }
 
     if let Some(remote_cas) = remote.as_ref()
         && try_remote_replay_bs(&run, &store, remote_cas, key)
     {
-        log_script_event("script-hit", &run.pkg_name);
+        script_hit();
         return EXIT_SUCCESS;
     }
 
-    let started = SystemTime::now();
+    let marker = start_marker(&home.join("leases"));
     let mut child = match Command::new(&run.real)
         .args(&run.args)
         .stdout(Stdio::piped())
@@ -692,14 +692,14 @@ pub fn run_trampoline(argv0: &Path, args: Vec<OsString>, home: PathBuf, bundle: 
             return EXIT_NOT_EXECUTED;
         }
     };
-    log_script_event("script-miss", &run.pkg_name);
+    script_miss();
     let mut portable_entry: Option<ScriptEntry> = None;
     if status.success()
         && let (Ok(out_s), Ok(err_s)) = (&out, &err)
     {
         portable_entry = store
             .shared_gc_lease()
-            .and_then(|_gc| run.ingest(&store, key, started, out_s, err_s))
+            .and_then(|_gc| run.ingest(&store, key, marker?, out_s, err_s))
             .ok()
             .flatten();
     }
@@ -832,8 +832,21 @@ mod tests {
         let cargo = PathBuf::from(r"D:\work\cargo");
         let roots = RootMap::new(pkg, out_dir.clone(), target.clone(), cargo);
 
+        let dir = std::env::temp_dir().join(format!("hstn-bs-{}-baked", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = CasStore::open(dir.join("home")).unwrap();
+        let baked_tokens = |roots: &RootMap, bytes: &[u8]| {
+            let file = dir.join("baked.rs");
+            fs::write(&file, bytes).unwrap();
+            store
+                .put_file_and_scan(&file, &roots.baked_needles)
+                .unwrap()
+                .1
+        };
+
         let rust_escaped = format!("pub const BAKED: &str = {:?};\n", out_dir.to_str().unwrap());
-        let tokens = roots.baked_tokens(rust_escaped.as_bytes());
+        let tokens = baked_tokens(&roots, rust_escaped.as_bytes());
         assert!(
             tokens.contains(&"$HSTN_BS_OUT"),
             "missing OUT token: {tokens:?}"
@@ -844,11 +857,7 @@ mod tests {
         );
 
         let fwd_slash = r#"const P: &str = "D:/work/WS~1/target-a/debug/build/bs_taint";"#;
-        assert!(
-            roots
-                .baked_tokens(fwd_slash.as_bytes())
-                .contains(&"$HSTN_BS_TARGET")
-        );
+        assert!(baked_tokens(&roots, fwd_slash.as_bytes()).contains(&"$HSTN_BS_TARGET"));
         assert_eq!(roots.root_for("$HSTN_BS_TARGET"), target.to_str());
         assert_eq!(
             roots.restore("cargo:rustc-link-search=native=$HSTN_BS_OUT"),
@@ -865,14 +874,11 @@ mod tests {
             PathBuf::from(r"\\?\D:\work\cargo"),
         );
         let stripped_escaped = r#"pub const P: &str = "D:\\work\\longname\\target-a\\out";"#;
-        assert!(
-            verbatim
-                .baked_tokens(stripped_escaped.as_bytes())
-                .contains(&"$HSTN_BS_TARGET")
-        );
+        assert!(baked_tokens(&verbatim, stripped_escaped.as_bytes()).contains(&"$HSTN_BS_TARGET"));
         assert_eq!(
             verbatim.root_for("$HSTN_BS_TARGET"),
             Some(r"D:\work\longname\target-a")
         );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

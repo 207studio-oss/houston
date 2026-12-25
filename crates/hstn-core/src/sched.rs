@@ -12,7 +12,7 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Warmth {
     Cold,
-    Warm { dirty_cgu_bucket: u8 },
+    Warm,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -26,7 +26,6 @@ pub enum MemoryPressure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lease {
     pub unit: UnitId,
-    pub package_family: String,
     pub phase: Phase,
     pub bytes: u64,
     pub threads: usize,
@@ -82,7 +81,6 @@ impl Budget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmissionRequest {
     pub unit: UnitId,
-    pub package_family: String,
     pub phase: Phase,
     pub predicted_bytes: u64,
     pub threads: usize,
@@ -93,7 +91,6 @@ pub enum WaitReason {
     CpuSlotsFull,
     MemoryBudget,
     PressureSqueeze,
-    SiblingSerialized,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,13 +124,6 @@ pub fn evaluate_admission(
     let reserved: u64 = active
         .iter()
         .fold(0u64, |acc, l| acc.saturating_add(l.bytes));
-    let sibling_bytes: u64 = active
-        .iter()
-        .filter(|l| l.package_family == req.package_family && l.unit != req.unit)
-        .fold(0u64, |acc, l| acc.saturating_add(l.bytes));
-    if sibling_bytes > 0 && sibling_bytes.saturating_add(req.predicted_bytes) > limit {
-        return AdmissionDecision::Wait(WaitReason::SiblingSerialized);
-    }
     if reserved.saturating_add(req.predicted_bytes) > limit {
         return AdmissionDecision::Wait(WaitReason::MemoryBudget);
     }

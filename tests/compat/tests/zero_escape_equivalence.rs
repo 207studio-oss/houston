@@ -42,13 +42,25 @@ fn direct_driver_probes_stdin_and_response_files_match_stock_without_rustc_on_pa
     let src = b"fn main() { println!(\"from-stdin=42\"); }\n";
     let stock_compile = h.run_rustc_stock(
         &work,
-        &["--crate-name", "stdin_demo", "-o", stock_out.to_str().unwrap(), "-"],
+        &[
+            "--crate-name",
+            "stdin_demo",
+            "-o",
+            stock_out.to_str().unwrap(),
+            "-",
+        ],
         &[],
         Some(src),
     );
     let hstn_compile = h.run_rustc_hstn(
         &work,
-        &["--crate-name", "stdin_demo", "-o", hstn_out.to_str().unwrap(), "-"],
+        &[
+            "--crate-name",
+            "stdin_demo",
+            "-o",
+            hstn_out.to_str().unwrap(),
+            "-",
+        ],
         &[],
         Some(src),
     );
@@ -74,7 +86,11 @@ fn direct_driver_probes_stdin_and_response_files_match_stock_without_rustc_on_pa
     .unwrap();
     let rsp_arg = format!("@{}", rsp_file.display());
     let rsp_res = h.run_rustc_hstn(&work, &[&rsp_arg], &[], None);
-    assert!(rsp_res.success, "response file compile failed: {}", rsp_res.stderr);
+    assert!(
+        rsp_res.success,
+        "response file compile failed: {}",
+        rsp_res.stderr
+    );
     assert_eq!(h.run_exe(&rsp_bin, &[]).stdout, "from-rsp=99\n");
 }
 
@@ -186,15 +202,18 @@ fn build_script_out_dir_project_matches_stock_and_rebuilds_on_input_change() {
     assert!(stock.success, "{}", stock.stderr);
     assert!(hstn.success, "{}", hstn.stderr);
     assert_eq!(
-        h.run_exe(&exe_path(&stock_target, "debug", "bs_app"), &[]).stdout,
-        h.run_exe(&exe_path(&hstn_target, "debug", "bs_app"), &[]).stdout
+        h.run_exe(&exe_path(&stock_target, "debug", "bs_app"), &[])
+            .stdout,
+        h.run_exe(&exe_path(&hstn_target, "debug", "bs_app"), &[])
+            .stdout
     );
 
     fs::write(proj.join("data.txt"), "beta-2\n").unwrap();
     let hstn2 = h.run_cargo_hstn(&proj, &hstn_target, &["build"], &[]);
     assert!(hstn2.success, "{}", hstn2.stderr);
     assert_eq!(
-        h.run_exe(&exe_path(&hstn_target, "debug", "bs_app"), &[]).stdout,
+        h.run_exe(&exe_path(&hstn_target, "debug", "bs_app"), &[])
+            .stdout,
         "msg=beta-2\n"
     );
 }
@@ -256,5 +275,9 @@ fn zero_retry_compile_error_matches_stock_and_is_never_published() {
     assert_eq!(extract_error_codes(&hstn2.stderr), vec!["E0308"]);
     let events = h.read_run_log();
     let (hits, misses, _) = count_events(&events, "bad_lib");
-    assert_eq!((hits, misses), (0, 0), "errors must never be cached or replayed: {events:?}");
+    assert_eq!(
+        (hits, misses),
+        (0, 0),
+        "errors must never be cached or replayed: {events:?}"
+    );
 }

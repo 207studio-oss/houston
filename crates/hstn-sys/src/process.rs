@@ -259,13 +259,15 @@ fn windows_wait_with_maxrss(mut child: Child) -> io::Result<ChildResult> {
             std::mem::size_of::<ProcessMemoryCounters>() as u32,
         )
     };
-    let max_rss_bytes = if ok != 0 {
-        counters.peak_working_set_size as u64
-    } else {
-        0
-    };
+    if ok == 0 {
+        let err = io::Error::last_os_error();
+        return Err(io::Error::new(
+            err.kind(),
+            format!("GetProcessMemoryInfo failed: {err}"),
+        ));
+    }
     Ok(ChildResult {
         status,
-        max_rss_bytes,
+        max_rss_bytes: counters.peak_working_set_size as u64,
     })
 }

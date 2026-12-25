@@ -170,63 +170,69 @@ pub fn cgroup_memory_bounds(
 
 #[cfg(target_os = "macos")]
 fn macos_snapshot() -> io::Result<MemorySnapshot> {
-    let total_bytes =
-        sysctl_u64("hw.memsize").ok_or_else(|| io::Error::other("sysctl hw.memsize failed"))?;
-    let available_bytes = macos_reclaimable_bytes().unwrap_or(0);
-    let swap_used_bytes = macos_swap_used_bytes().unwrap_or(0);
-    let pressure = match sysctl_i32("kern.memorystatus_vm_pressure_level") {
-        Some(l) if l >= 4 => MemoryPressure::Critical,
-        Some(l) if l >= 2 => MemoryPressure::Warn,
-        _ => MemoryPressure::Normal,
-    };
     Ok(MemorySnapshot {
-        total_bytes,
+        total_bytes: sysctl_u64("hw.memsize")?,
         limit_bytes: None,
-        available_bytes,
-        swap_used_bytes,
-        pressure,
+        available_bytes: macos_reclaimable_bytes()?,
+        swap_used_bytes: macos_swap_used_bytes()?,
+        pressure: macos_pressure_level(sysctl_i32("kern.memorystatus_vm_pressure_level")?),
     })
 }
 
 #[cfg(target_os = "macos")]
-fn sysctl_u64(key: &str) -> Option<u64> {
-    use std::ffi::CString;
-    let name = CString::new(key).ok()?;
-    let mut val = 0u64;
-    let mut len = std::mem::size_of::<u64>();
-    let rc = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            (&raw mut val).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    (rc == 0).then_some(val)
+fn macos_pressure_level(level: libc::c_int) -> MemoryPressure {
+    if level >= 4 {
+        MemoryPressure::Critical
+    } else if level >= 2 {
+        MemoryPressure::Warn
+    } else {
+        MemoryPressure::Normal
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn sysctl_i32(key: &str) -> Option<libc::c_int> {
+fn query_error(query: &str, err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{query} failed: {err}"))
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_read<T>(key: &str, value: &mut T) -> io::Result<()> {
     use std::ffi::CString;
-    let name = CString::new(key).ok()?;
-    let mut val: libc::c_int = 0;
-    let mut len = std::mem::size_of::<libc::c_int>();
+    let name = CString::new(key).map_err(|err| query_error(key, err.into()))?;
+    let mut len = std::mem::size_of::<T>();
     let rc = unsafe {
         libc::sysctlbyname(
             name.as_ptr(),
-            (&raw mut val).cast(),
+            (value as *mut T).cast(),
             &mut len,
             std::ptr::null_mut(),
             0,
         )
     };
-    (rc == 0).then_some(val)
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        return Err(query_error(&format!("sysctl {key}"), err));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_u64(key: &str) -> io::Result<u64> {
+    let mut val = 0u64;
+    sysctl_read(key, &mut val)?;
+    Ok(val)
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_i32(key: &str) -> io::Result<libc::c_int> {
+    let mut val: libc::c_int = 0;
+    sysctl_read(key, &mut val)?;
+    Ok(val)
 }
 
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
-fn macos_reclaimable_bytes() -> Option<u64> {
+fn macos_reclaimable_bytes() -> io::Result<u64> {
     let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;
     let rc = unsafe {
@@ -237,31 +243,27 @@ fn macos_reclaimable_bytes() -> Option<u64> {
             &mut count,
         )
     };
+    if rc != libc::KERN_SUCCESS {
+        return Err(io::Error::other(format!(
+            "host_statistics64 HOST_VM_INFO64 failed: kern_return {rc}"
+        )));
+    }
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    (rc == 0 && page > 0).then(|| {
-        let pages = (stats.free_count as u64)
-            .saturating_add(stats.purgeable_count as u64)
-            .saturating_add((stats.inactive_count as u64).min(stats.external_page_count as u64));
-        pages.saturating_mul(page as u64)
-    })
+    if page <= 0 {
+        let err = io::Error::last_os_error();
+        return Err(query_error("sysconf _SC_PAGESIZE", err));
+    }
+    let pages = (stats.free_count as u64)
+        .saturating_add(stats.purgeable_count as u64)
+        .saturating_add((stats.inactive_count as u64).min(stats.external_page_count as u64));
+    Ok(pages.saturating_mul(page as u64))
 }
 
 #[cfg(target_os = "macos")]
-fn macos_swap_used_bytes() -> Option<u64> {
-    use std::ffi::CString;
-    let name = CString::new("vm.swapusage").ok()?;
+fn macos_swap_used_bytes() -> io::Result<u64> {
     let mut usage: libc::xsw_usage = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::xsw_usage>();
-    let rc = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            (&raw mut usage).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    (rc == 0).then_some(usage.xsu_used)
+    sysctl_read("vm.swapusage", &mut usage)?;
+    Ok(usage.xsu_used)
 }
 
 #[cfg(target_os = "linux")]
@@ -382,4 +384,27 @@ fn windows_snapshot() -> io::Result<MemorySnapshot> {
         swap_used_bytes: commit_used.saturating_sub(phys_used),
         pressure,
     })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_sysctl_is_an_error_naming_the_query() {
+        for err in [
+            sysctl_u64("hstn.no_such_u64").unwrap_err(),
+            sysctl_i32("hstn.no_such_i32").unwrap_err(),
+        ] {
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            assert!(err.to_string().contains("sysctl hstn.no_such_"), "{err}");
+        }
+    }
+
+    #[test]
+    fn pressure_levels_map_to_memory_pressure() {
+        assert_eq!(macos_pressure_level(1), MemoryPressure::Normal);
+        assert_eq!(macos_pressure_level(2), MemoryPressure::Warn);
+        assert_eq!(macos_pressure_level(4), MemoryPressure::Critical);
+    }
 }

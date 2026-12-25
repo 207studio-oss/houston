@@ -68,6 +68,14 @@ fn fake_hstn_rustc(dir: &Path) -> PathBuf {
     shim
 }
 
+#[cfg(unix)]
+fn write_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn shim_keys(home: &Path) -> BTreeSet<OsString> {
     let Ok(entries) = fs::read_dir(home.join("shims")) else {
         return BTreeSet::new();
@@ -157,6 +165,7 @@ fn cargo_subcommand_passes_flags_without_fallback() {
         ])
         .env("HSTN_CARGO", env!("CARGO"))
         .env("HSTN_RUSTC", &fake_driver)
+        .env("HSTN_SYSROOT", toolchain_sysroot())
         .output()
         .unwrap();
     assert!(
@@ -249,6 +258,7 @@ fn cargo_subcommand_propagates_driver_and_clears_inherited_wrappers() {
         .current_dir(&proj)
         .env("HSTN_CARGO", cargo_bin)
         .env("HSTN_RUSTC", &real_rustc)
+        .env("HSTN_RUSTC_DRIVER", &real_rustc)
         .env("RUSTC", "nonexistent-env-rustc")
         .env("CARGO_BUILD_RUSTC", "nonexistent-env-build-rustc")
         .env("RUSTC_WRAPPER", "nonexistent-env-wrapper")
@@ -321,6 +331,7 @@ fn cargo_test_injects_matching_rustdoc_and_skips_shell_wrapper_in_path() {
         .arg(&target_dir)
         .current_dir(&proj)
         .env("HSTN_RUSTC", &real_rustc)
+        .env("HSTN_RUSTC_DRIVER", &real_rustc)
         .env("PATH", &combined_path)
         .env("RUSTDOC", "nonexistent-wrong-rustdoc")
         .env("CARGO_BUILD_RUSTDOC", "nonexistent-wrong-rustdoc")
@@ -398,6 +409,7 @@ fn doctor_warns_on_cargo_config_overrides_and_wrapper_and_auto_gc_reclaims() {
     let out = hstn(&home)
         .args(["cargo", "--version"])
         .env("HSTN_RUSTC", &real_rustc)
+        .env("HSTN_RUSTC_DRIVER", &real_rustc)
         .env("HSTN_CAP", "4096")
         .env("HSTN_RUN_LOG", &run_log)
         .env("PATH", &combined_path)
@@ -414,7 +426,7 @@ fn doctor_warns_on_cargo_config_overrides_and_wrapper_and_auto_gc_reclaims() {
 }
 
 #[test]
-fn cargo_auto_selects_sysroot_cargo_over_path_and_reports_run_log_counts() {
+fn cargo_auto_selects_sysroot_cargo_over_path() {
     let home = temp_home("cranelift-sysroot");
     let sysroot_dir = home.join("fake-sysroot");
     let sysroot_bin = sysroot_dir.join("bin");
@@ -433,6 +445,7 @@ fn cargo_auto_selects_sysroot_cargo_over_path_and_reports_run_log_counts() {
     let out = hstn(&home)
         .args(["cargo", "--version"])
         .env("HSTN_RUSTC", &real_rustc)
+        .env("HSTN_RUSTC_DRIVER", &real_rustc)
         .env("HSTN_SYSROOT", &sysroot_dir)
         .env("PATH", &empty_path)
         .output()
@@ -457,6 +470,7 @@ fn cargo_rejects_wrapper_only_path_and_explicit_wrapper_reentry() {
     cmd.args(["cargo", "--version"])
         .env("HSTN_SYSROOT", &home)
         .env("HSTN_RUSTC", HSTN)
+        .env("HSTN_RUSTC_DRIVER", HSTN)
         .env("PATH", &home);
     let out = cmd.output().unwrap();
     assert!(!out.status.success());
@@ -474,7 +488,7 @@ fn cargo_rejects_wrapper_only_path_and_explicit_wrapper_reentry() {
 }
 
 #[test]
-fn cargo_clippy_exposes_rustc_named_driver_shim() {
+fn cargo_alias_expanding_to_clippy_runs_through_the_rustc_named_shim() {
     let home = temp_home("clippy-shim");
     let proj = home.join("proj");
     fs::create_dir_all(proj.join("src")).unwrap();
@@ -485,25 +499,28 @@ fn cargo_clippy_exposes_rustc_named_driver_shim() {
     .unwrap();
     fs::write(proj.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
 
+    fs::create_dir_all(proj.join(".cargo")).unwrap();
+    fs::write(
+        proj.join(".cargo/config.toml"),
+        "[alias]\nlint = \"clippy --all-targets\"\n",
+    )
+    .unwrap();
+
     toolchain_bin("clippy-driver");
     let real_rustc = toolchain_bin("rustc");
     let tools = home.join("tools");
     let renamed_driver = tools.join(format!("hstn-rustc{}", std::env::consts::EXE_SUFFIX));
     hstn_sys::install_executable_alias(&real_rustc, &renamed_driver).unwrap();
-    hstn_sys::install_executable_alias(
-        &real_rustc,
-        &tools.join(format!("hstn-rustc-driver{}", std::env::consts::EXE_SUFFIX)),
-    )
-    .unwrap();
 
     let target_dir = home.join("target");
     let out = hstn(&home)
-        .args(["cargo", "clippy", "--all-targets", "--target-dir"])
+        .args(["cargo", "lint", "--target-dir"])
         .arg(&target_dir)
         .args(["--", "-D", "warnings"])
         .current_dir(&proj)
         .env("HSTN_CARGO", env!("CARGO"))
         .env("HSTN_RUSTC", &renamed_driver)
+        .env("HSTN_RUSTC_DRIVER", &real_rustc)
         .env_remove("CARGO_TARGET_DIR")
         .output()
         .unwrap();
@@ -513,44 +530,199 @@ fn cargo_clippy_exposes_rustc_named_driver_shim() {
     let _ = fs::remove_dir_all(&home);
 }
 
+#[cfg(unix)]
 #[test]
-fn clippy_behind_hstn_flags_and_cargo_global_options_selects_the_shim() {
-    for (name, args) in [
-        ("plain", &["cargo", "--version"][..]),
-        (
-            "checksum",
-            &["cargo", "--checksum-freshness", "clippy", "--version"][..],
-        ),
-        (
-            "color",
-            &["cargo", "--color", "always", "clippy", "--version"][..],
-        ),
-    ] {
-        let home = temp_home(&format!("clippy-detect-{name}"));
-        let out = hstn(&home)
+fn build_script_project_builds_through_the_rustc_named_shim() {
+    let home = temp_home("build-script-shim");
+    let proj = home.join("proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"script_shim_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("build.rs"),
+        "fn main() {\n    let rustc = std::env::var(\"RUSTC\").unwrap();\n    assert!(std::process::Command::new(&rustc).arg(\"--version\").status().unwrap().success());\n    println!(\"cargo:rustc-env=SEEN_RUSTC={rustc}\");\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("src/main.rs"),
+        "fn main() {\n    println!(\"{}\", env!(\"SEEN_RUSTC\"));\n}\n",
+    )
+    .unwrap();
+
+    let tools = home.join("tools");
+    let shim = tools.join("hstn-rustc");
+    write_script(
+        &shim,
+        &format!("exec '{}' \"$@\"", toolchain_bin("rustc").display()),
+    );
+    fs::write(tools.join("hstn-rustc-driver"), b"driver").unwrap();
+
+    let out = hstn(&home)
+        .args(["cargo", "run", "-q", "--target-dir"])
+        .arg(home.join("target"))
+        .current_dir(&proj)
+        .env("HSTN_CARGO", env!("CARGO"))
+        .env("HSTN_RUSTC", &shim)
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let seen = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    assert!(seen.starts_with(home.join("shims")), "{}", seen.display());
+    assert!(seen.ends_with("rustc"), "{}", seen.display());
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_sysroot_rustdoc_fails_by_path_without_reaching_path_rustdoc() {
+    let home = temp_home("rustdoc-missing");
+    let proj = home.join("proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"rustdoc_missing\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(proj.join("src/lib.rs"), "/// ```\n/// ```\npub fn f() {}\n").unwrap();
+
+    let sysroot = home.join("sysroot");
+    fs::create_dir_all(&sysroot).unwrap();
+    let marker = home.join("path-rustdoc-ran");
+    let path_dir = home.join("path-bin");
+    write_script(
+        &path_dir.join("rustdoc"),
+        &format!(": > '{}'", marker.display()),
+    );
+    let mut search = vec![path_dir];
+    search.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let real_rustc = toolchain_bin("rustc");
+    let run = |args: &[&str]| {
+        hstn(&home)
             .args(args)
+            .current_dir(&proj)
             .env("HSTN_CARGO", env!("CARGO"))
-            .env("HSTN_SYSROOT", toolchain_sysroot())
-            .env("HSTN_RUSTC", fake_hstn_rustc(&home.join("tools")))
+            .env("HSTN_RUSTC", &real_rustc)
+            .env("HSTN_RUSTC_DRIVER", &real_rustc)
+            .env("HSTN_SYSROOT", &sysroot)
+            .env("PATH", std::env::join_paths(&search).unwrap())
+            .env("CARGO_TARGET_DIR", home.join("target"))
+            .env_remove("RUSTDOC")
+            .env_remove("CARGO_BUILD_RUSTDOC")
             .output()
-            .unwrap();
-        let stderr = stderr_of(&out);
-        if name == "checksum" {
-            assert!(
-                out.status.success() || stderr.contains("only accepted on the nightly channel"),
-                "{name}: {stderr}"
-            );
-            assert!(stderr.contains("checksum=on"), "{name}: {stderr}");
-        } else {
-            assert!(out.status.success(), "{name}: {stderr}");
-        }
-        assert_eq!(
-            shim_keys(&home).len(),
-            usize::from(name != "plain"),
-            "{name}"
-        );
-        let _ = fs::remove_dir_all(&home);
+            .unwrap()
+    };
+    let expected = sysroot.join("bin").join("rustdoc");
+
+    let out = run(&["cargo", "test", "--doc"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains(&*expected.to_string_lossy()),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(!marker.exists(), "rustdoc on PATH ran");
+
+    let doctor = run(&["doctor"]);
+    assert!(doctor.status.success(), "{}", stderr_of(&doctor));
+    let stdout = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "warning: rustdoc is not an executable file: {}",
+            expected.display()
+        )),
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn script_and_unleased_events_reach_the_summary() {
+    let home = temp_home("script-summary");
+    let cargo = home.join("tools").join("cargo");
+    write_script(
+        &cargo,
+        "printf 'script-hit a\\nscript-hit b\\nscript-miss c\\nunleased d no admission\\n' >> \"$HSTN_RUN_LOG\"",
+    );
+    let real_rustc = toolchain_bin("rustc");
+    let out = hstn(&home)
+        .args(["cargo", "build"])
+        .env("HSTN_CARGO", &cargo)
+        .env("HSTN_RUSTC", &real_rustc)
+        .env("HSTN_RUSTC_DRIVER", &real_rustc)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("script-hit=2 script-miss=1 unleased=1"),
+        "{}",
+        stderr_of(&out)
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_failed_sysroot_lookup_is_an_error_before_cargo_runs() {
+    let home = temp_home("sysroot-lookup");
+    let out = hstn(&home)
+        .args(["cargo", "--version"])
+        .env("HSTN_CARGO", env!("CARGO"))
+        .env("HSTN_RUSTC", fake_hstn_rustc(&home.join("tools")))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(
+        stderr_of(&out).contains("--print sysroot failed"),
+        "{}",
+        stderr_of(&out)
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cargo_config_lookup_matches_cargo() {
+    let home = temp_home("cargo-config");
+    let user_home = home.join("user");
+    fs::create_dir_all(user_home.join(".cargo")).unwrap();
+    for (name, rustc) in [
+        (".cargo/config", "extensionless-rustc"),
+        (".cargo/config.toml", "toml-rustc"),
+    ] {
+        fs::write(
+            user_home.join(name),
+            format!("[build]\nrustc = \"{rustc}\"\n"),
+        )
+        .unwrap();
     }
+    fs::write(home.join("config.toml"), "[build]\nrustc = \"cwd-rustc\"\n").unwrap();
+
+    let out = hstn(&home)
+        .args(["doctor"])
+        .current_dir(&home)
+        .env("CARGO_HOME", "")
+        .env("HOME", &user_home)
+        .env("USERPROFILE", &user_home)
+        .env("HSTN_RUSTC", toolchain_bin("rustc"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("extensionless-rustc"), "{stdout}");
+    assert!(!stdout.contains("toml-rustc"), "{stdout}");
+    assert!(!stdout.contains("cwd-rustc"), "{stdout}");
+
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -558,9 +730,9 @@ fn each_driver_identity_gets_its_own_immutable_shim() {
     let home = temp_home("shim-identity");
     let first = fake_hstn_rustc(&home.join("first"));
     let second = fake_hstn_rustc(&home.join("second"));
-    let clippy_with = |driver: &Path| {
+    let shims_after = |driver: &Path| {
         let out = hstn(&home)
-            .args(["cargo", "clippy", "--version"])
+            .args(["cargo", "--version"])
             .env("HSTN_CARGO", env!("CARGO"))
             .env("HSTN_SYSROOT", toolchain_sysroot())
             .env("HSTN_RUSTC", driver)
@@ -570,11 +742,11 @@ fn each_driver_identity_gets_its_own_immutable_shim() {
         shim_keys(&home)
     };
 
-    let after_first = clippy_with(&first);
+    let after_first = shims_after(&first);
     assert_eq!(after_first.len(), 1);
-    assert_eq!(clippy_with(&first), after_first);
+    assert_eq!(shims_after(&first), after_first);
 
-    let after_second = clippy_with(&second);
+    let after_second = shims_after(&second);
     assert_eq!(after_second.len(), 2);
     assert!(after_second.is_superset(&after_first));
 
@@ -584,7 +756,7 @@ fn each_driver_identity_gets_its_own_immutable_shim() {
         .unwrap()
         .write_all(b"rebuilt")
         .unwrap();
-    let after_rebuild = clippy_with(&first);
+    let after_rebuild = shims_after(&first);
     assert_eq!(after_rebuild.len(), 3);
     assert!(after_rebuild.is_superset(&after_second));
 
@@ -592,7 +764,7 @@ fn each_driver_identity_gets_its_own_immutable_shim() {
 }
 
 #[test]
-fn clippy_fails_closed_when_the_relocated_shim_has_no_driver() {
+fn cargo_fails_closed_when_the_shim_has_no_driver() {
     let home = temp_home("shim-no-driver");
     let shim = fake_hstn_rustc(&home.join("tools"));
     fs::remove_file(
@@ -600,7 +772,7 @@ fn clippy_fails_closed_when_the_relocated_shim_has_no_driver() {
     )
     .unwrap();
     let out = hstn(&home)
-        .args(["cargo", "clippy", "--version"])
+        .args(["cargo", "--version"])
         .env("HSTN_CARGO", env!("CARGO"))
         .env("HSTN_SYSROOT", toolchain_sysroot())
         .env("HSTN_RUSTC", &shim)
@@ -672,6 +844,27 @@ fn gc_with_an_unknown_flag_removes_nothing() {
 }
 
 #[test]
+fn serve_on_a_wildcard_address_without_a_token_exits_before_listening() {
+    let home = temp_home("serve-open-bind");
+    let mut server = hstn(&home)
+        .args(["serve", "--bind", "0.0.0.0:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first_line = String::new();
+    BufReader::new(server.stderr.take().unwrap())
+        .read_line(&mut first_line)
+        .unwrap();
+    if first_line.contains("listening") {
+        server.kill().unwrap();
+    }
+    let status = server.wait().unwrap();
+    assert_eq!(status.code(), Some(1), "{first_line}");
+    assert!(first_line.contains("without a token"), "{first_line}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn serve_with_an_attached_token_requires_authentication() {
     let home = temp_home("serve-token");
     let mut server = hstn(&home)
@@ -718,6 +911,7 @@ fn inherited_switches_reach_the_summary_and_the_exit_code_is_the_childs() {
             .args(args)
             .env("HSTN_CARGO", env!("CARGO"))
             .env("HSTN_RUSTC", &fake_driver)
+            .env("HSTN_SYSROOT", toolchain_sysroot())
             .env("HSTN_NO_REUSE", no_reuse)
             .env("HSTN_VIRTUAL_WS_ROOT", "/inherited-ws")
             .output()
@@ -730,6 +924,9 @@ fn inherited_switches_reach_the_summary_and_the_exit_code_is_the_childs() {
 
     let explicit_off = stderr_of(&cargo(&["--version"], "0"));
     assert!(explicit_off.contains("reuse=on"), "{explicit_off}");
+
+    let spelled = stderr_of(&cargo(&["--version"], "true"));
+    assert!(spelled.contains("reuse=off"), "{spelled}");
 
     let invalid = cargo(&["--version"], "yes");
     assert_eq!(invalid.status.code(), Some(1));
@@ -747,7 +944,7 @@ fn inherited_switches_reach_the_summary_and_the_exit_code_is_the_childs() {
 }
 
 #[test]
-fn relative_environment_paths_are_exported_absolute_and_stale_rustdoc_is_removed() {
+fn relative_environment_paths_are_exported_absolute_and_stale_rustdoc_is_replaced() {
     let home = temp_home("absolute-exports");
     let proj = home.join("proj");
     fs::create_dir_all(proj.join("src")).unwrap();
@@ -769,6 +966,7 @@ fn relative_environment_paths_are_exported_absolute_and_stale_rustdoc_is_removed
         .current_dir(&proj)
         .env("HSTN_CARGO", env!("CARGO"))
         .env("HSTN_RUSTC", toolchain_bin("rustc"))
+        .env("HSTN_RUSTC_DRIVER", toolchain_bin("rustc"))
         .env("HSTN_RUN_LOG", "rel-run.log")
         .env("HSTN_SYSROOT", "rel-sysroot")
         .env("RUSTDOC", "nonexistent-stale-rustdoc")
@@ -795,8 +993,12 @@ fn relative_environment_paths_are_exported_absolute_and_stale_rustdoc_is_removed
         assert!(value.is_absolute(), "{name}={}", value.display());
         assert!(value.ends_with(relative), "{name}={}", value.display());
     }
-    assert_eq!(exported("RUSTDOC"), "");
-    assert_eq!(exported("CARGO_BUILD_RUSTDOC"), "");
+    let rustdoc = PathBuf::from(exported("HSTN_SYSROOT"))
+        .join("bin")
+        .join(format!("rustdoc{}", std::env::consts::EXE_SUFFIX));
+    for name in ["RUSTDOC", "CARGO_BUILD_RUSTDOC"] {
+        assert_eq!(PathBuf::from(exported(name)), rustdoc, "{name}");
+    }
     assert!(proj.join("rel-home").join("leases").is_dir());
 
     let _ = fs::remove_dir_all(&home);
@@ -811,6 +1013,7 @@ fn explicit_overrides_that_fail_validation_are_errors() {
             .args(["cargo", "--version"])
             .env("HSTN_CARGO", env!("CARGO"))
             .env("HSTN_RUSTC", &fake_driver)
+            .env("HSTN_SYSROOT", toolchain_sysroot())
             .env(name, home.join("missing"))
             .output()
             .unwrap();

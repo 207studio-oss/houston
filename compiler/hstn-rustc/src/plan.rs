@@ -1,17 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use hstn_core::{
-    ArgToken, CanonicalHasher, CrateType, Digest, ExternMap, InterfaceId, ProbeId, ProbeSpec,
-    RPath, Root, TargetKind, UnitId, UnitSpec,
+    ArgToken, CanonicalHasher, CrateType, Digest, ExternMap, InterfaceId, PackageIdentity, ProbeId,
+    ProbeSpec, RPath, Root, TargetKind, UnitId, UnitSpec,
 };
-use hstn_runtime::{DigestCache, RootBindings};
-use hstn_sys::{ObjectFormat, host_profile, is_executable_file, path_to_os_bytes};
+use hstn_runtime::{DigestCache, RootBindings, cargo_home};
+use hstn_sys::{ObjectFormat, host_profile, path_to_os_bytes};
+
+use crate::paths::{absolutize, clean_lexically, find_target_root, strip_verbatim};
+use crate::settings::Settings;
+use crate::tools::{
+    CODEGEN_ENV, LINK_ENV, env_digest, hash_resolved_tool, hash_xcrun_target, resolve_executable,
+};
+use crate::trace::{NativeLibKind, NativeLibSpec};
 
 const VALUE_FLAGS: &[&str] = &[
     "--cfg",
+    "--codegen",
     "--check-cfg",
     "--cap-lints",
     "--target",
@@ -85,29 +93,16 @@ pub struct ParsedJob {
     pub is_workspace_crate: bool,
     pub has_explicit_threads: bool,
     pub use_fast_linker: bool,
+    pub bundles_native_static: bool,
+    pub native_search_dirs: Vec<PathBuf>,
+    pub keyed_libs: BTreeSet<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
 pub enum CompilePlan {
-    Probe,
+    Probe { target_spec: Option<Digest> },
     Private { crate_name: String, reason: String },
     Shareable(Box<ParsedJob>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NativeLibKind {
-    Static = 0,
-    Dylib = 1,
-    Framework = 2,
-    Default = 3,
-}
-
-#[derive(Clone, Debug)]
-struct NativeLibSpec {
-    kind: NativeLibKind,
-    name: String,
-    verbatim: bool,
-    no_bundle: bool,
 }
 
 struct LinkInputContext<'a> {
@@ -149,6 +144,7 @@ pub fn classify(
     bundle: Digest,
     sysroot: &Path,
     digest_cache: &DigestCache,
+    settings: &Settings,
 ) -> CompilePlan {
     let compiler_args = if args.is_empty() { &[][..] } else { &args[1..] };
 
@@ -178,20 +174,21 @@ pub fn classify(
     let mut has_explicit_target = false;
     let mut extern_pairs: Vec<(String, PathBuf)> = Vec::new();
     let mut input_paths: Vec<PathBuf> = Vec::new();
+    let mut has_explicit_info = false;
+    let mut stopping_print = false;
+    let mut print_to_file = false;
+    let mut native_cpu = false;
+    let mut external_backend = false;
+    let mut llvm_plugins = false;
+    let mut metadata: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < compiler_args.len() {
         let a = compiler_args[i].as_str();
-        if a == "-vV"
-            || a == "--version"
-            || a == "-V"
-            || a == "-h"
-            || a == "--help"
-            || a == "--print"
-            || a.starts_with("--print=")
-            || a == "--explain"
-        {
-            return CompilePlan::Probe;
+        if matches!(a, "-vV" | "--version" | "-V" | "-h" | "--help") {
+            has_explicit_info = true;
+            i += 1;
+            continue;
         }
         if a.starts_with('@') {
             response_file = true;
@@ -213,7 +210,15 @@ pub fn classify(
             i += 1;
             continue;
         }
-        if let Some(v) = flag_value(compiler_args, &mut i, "--crate-name") {
+        if let Some(v) = flag_value(compiler_args, &mut i, "--print") {
+            let (kind, file) = v.split_once('=').map_or((v, None), |(k, f)| (k, Some(f)));
+            stopping_print |= !matches!(kind, "native-static-libs" | "link-args");
+            print_to_file |= file.is_some();
+        } else if flag_value(compiler_args, &mut i, "--explain").is_some() {
+            has_explicit_info = true;
+        } else if let Some(v) = flag_value(compiler_args, &mut i, "-W") {
+            has_explicit_info |= v == "help";
+        } else if let Some(v) = flag_value(compiler_args, &mut i, "--crate-name") {
             crate_name = v.to_string();
         } else if let Some(v) = flag_value(compiler_args, &mut i, "--crate-type") {
             crate_types.extend(v.split(',').map(String::from));
@@ -256,15 +261,30 @@ pub fn classify(
                 native_libs.push(spec);
             }
         } else if let Some(v) = flag_value(compiler_args, &mut i, "-Z") {
-            if v.starts_with("threads=") || v == "threads" {
-                has_explicit_threads = true;
-            }
-            if v.starts_with("linker-features=") {
-                has_explicit_linker_override = true;
-            }
-        } else if let Some(v) = flag_value(compiler_args, &mut i, "-C") {
             let (k, val) = v.split_once('=').unwrap_or((v, ""));
-            match k {
+            match k.replace('_', "-").as_str() {
+                "help" => has_explicit_info = true,
+                "threads" => has_explicit_threads = true,
+                "linker-features" => has_explicit_linker_override = true,
+                "tune-cpu" => native_cpu |= val == "native",
+                "codegen-backend" => external_backend |= val.contains(['.', '/', '\\']),
+                "llvm-plugins" => llvm_plugins |= !val.is_empty(),
+                _ => {}
+            }
+        } else if let Some(v) = flag_value(compiler_args, &mut i, "-C")
+            .or_else(|| flag_value(compiler_args, &mut i, "--codegen"))
+        {
+            let (k, val) = v.split_once('=').unwrap_or((v, ""));
+            match k.replace('_', "-").as_str() {
+                "help" => has_explicit_info = true,
+                "target-cpu" => {
+                    native_cpu |= val == "native";
+                    stopping_print |= val == "help";
+                }
+                "target-feature" => stopping_print |= val == "help",
+                "tune-cpu" => native_cpu |= val == "native",
+                "metadata" => metadata.push(val.to_string()),
+                "llvm-plugins" => llvm_plugins |= !val.is_empty(),
                 "extra-filename" => extra_filename = val.to_string(),
                 "incremental" if !val.is_empty() => incremental_dir = Some(PathBuf::from(val)),
                 "linker" if !val.is_empty() => {
@@ -308,49 +328,63 @@ pub fn classify(
         i += 1;
     }
 
-    if crate_name.is_empty() && input_paths.is_empty() && !stdin_input {
-        return CompilePlan::Probe;
-    }
     let label = if crate_name.is_empty() {
         "crate".to_string()
     } else {
         crate_name.clone()
     };
+    let private = |reason: &str| CompilePlan::Private {
+        crate_name: label.clone(),
+        reason: reason.into(),
+    };
 
-    if std::env::var_os("HSTN_NO_REUSE").is_some_and(|v| v == "1") {
-        return CompilePlan::Private {
-            crate_name: label,
-            reason: "no-reuse".into(),
-        };
+    if native_cpu {
+        return private("native-cpu");
+    }
+    if external_backend {
+        return private("external-backend");
+    }
+    if llvm_plugins {
+        return private("llvm-plugins");
     }
     if response_file {
-        return CompilePlan::Private {
-            crate_name: label,
-            reason: "response-file".into(),
+        return private("response-file");
+    }
+    if print_to_file {
+        return private("print-to-file");
+    }
+    if stopping_print && !input_paths.is_empty() {
+        return private("print-with-input");
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return private("no-cwd");
+    };
+    let target_spec_digest = match has_explicit_target
+        .then(|| target_spec_file(&target_triple, &cwd))
+        .flatten()
+        .map(|file| digest_cache.hash_file(&file))
+        .transpose()
+    {
+        Ok(digest) => digest,
+        Err(_) => return private("unreadable-target-spec"),
+    };
+    if (has_explicit_info || stopping_print) && input_paths.is_empty() {
+        return CompilePlan::Probe {
+            target_spec: target_spec_digest,
         };
+    }
+    if input_paths.is_empty() && !stdin_input {
+        return private("no-input");
+    }
+    if settings.no_reuse {
+        return private("no-reuse");
     }
     if stdin_input {
-        return CompilePlan::Private {
-            crate_name: label,
-            reason: "stdin".into(),
-        };
+        return private("stdin");
     }
     if input_paths.len() != 1 {
-        return CompilePlan::Private {
-            crate_name: label,
-            reason: "multi-input".into(),
-        };
+        return private("multi-input");
     }
-
-    let cwd = match std::env::current_dir() {
-        Ok(c) => c,
-        Err(_) => {
-            return CompilePlan::Private {
-                crate_name: label,
-                reason: "no-cwd".into(),
-            };
-        }
-    };
 
     let resolved_out_dir = match (&out_dir, &explicit_output) {
         (Some(d), _) => absolutize(&cwd, d),
@@ -365,19 +399,11 @@ pub fn classify(
 
     let target_root =
         find_target_root(&resolved_out_dir).unwrap_or_else(|| resolved_out_dir.clone());
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(|h| PathBuf::from(h).join(".cargo"))
-        });
-
     let mut bindings = RootBindings::new()
         .with_root(Root::Ws, &cwd)
         .with_root(Root::Target, &target_root)
         .with_root(Root::Sysroot, sysroot);
-    if let Some(ch) = cargo_home {
+    if let Ok(ch) = cargo_home() {
         bindings = bindings.with_root(Root::CargoHome, ch);
     }
     if let Some(virt) = std::env::var_os("HSTN_VIRTUAL_WS_ROOT").filter(|v| !v.is_empty()) {
@@ -496,7 +522,6 @@ pub fn classify(
     };
 
     let path_env = std::env::var_os("PATH");
-    let want_fast_linker = std::env::var_os("HSTN_FAST_LINKER").is_some_and(|v| v == "1");
     let host_supports_lld = match (profile.object_format, profile.arch) {
         (ObjectFormat::Elf, "x86_64") => true,
         (ObjectFormat::Elf, _) => {
@@ -506,7 +531,7 @@ pub fn classify(
         _ => false,
     };
     let use_fast_linker = is_linked
-        && want_fast_linker
+        && settings.fast_linker
         && !has_explicit_target
         && !has_explicit_linker_override
         && host_supports_lld;
@@ -526,8 +551,8 @@ pub fn classify(
         fast_linker: use_fast_linker,
         digest_cache,
     };
-    let linker_id = match compute_linker_id(&link_ctx) {
-        Ok(id) => id,
+    let (linker_id, keyed_libs) = match compute_linker_id(&link_ctx) {
+        Ok(linked) => linked,
         Err(reason) => {
             return CompilePlan::Private {
                 crate_name: label,
@@ -536,17 +561,42 @@ pub fn classify(
         }
     };
 
+    let package = match (
+        std::env::var("CARGO_PKG_NAME"),
+        std::env::var("CARGO_PKG_VERSION"),
+    ) {
+        (Ok(name), Ok(version)) => PackageIdentity::Cargo { name, version },
+        _ => PackageIdentity::Raw {
+            metadata: (!metadata.is_empty()).then(|| metadata.join(",")),
+        },
+    };
+    let target_spec = match target_spec_digest {
+        Some(digest) => format!(
+            "{}:{}",
+            Path::new(&target_triple)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy())
+                .unwrap_or_default(),
+            digest.to_hex()
+        ),
+        None => target_triple.clone(),
+    };
     let unit_spec = UnitSpec {
         pkg: label.clone(),
+        package,
         target_kind,
         demanded_crate_types: demanded,
         profile: profile_tag,
         features,
-        target_spec: target_triple,
+        target_spec,
     };
     let unit_id = unit_spec.unit_id();
 
     let mut norm_args = normalize_args(compiler_args, &cwd, &bindings);
+    norm_args.push(ArgToken::literal(&format!(
+        "hstn-codegen-env={}",
+        env_digest(CODEGEN_ENV).to_hex()
+    )));
     match debug_sharing {
         DebugSharing::PinTarget => {
             if let Some(target_digest) = bindings.root_value_digest(Root::Target) {
@@ -589,7 +639,23 @@ pub fn classify(
         is_workspace_crate,
         has_explicit_threads,
         use_fast_linker,
+        bundles_native_static,
+        native_search_dirs: native_search_dirs
+            .iter()
+            .map(|dir| absolutize(&cwd, dir))
+            .collect(),
+        keyed_libs,
     }))
+}
+
+fn target_spec_file(target: &str, cwd: &Path) -> Option<PathBuf> {
+    if target.ends_with(".json") {
+        return Some(absolutize(cwd, Path::new(target)));
+    }
+    let search = std::env::var_os("RUST_TARGET_PATH")?;
+    std::env::split_paths(&search)
+        .map(|dir| absolutize(cwd, &dir).join(format!("{target}.json")))
+        .find(|file| file.is_file())
 }
 
 fn parse_native_search_dir(val: &str) -> Option<PathBuf> {
@@ -614,7 +680,7 @@ fn parse_native_lib_spec(val: &str) -> Option<NativeLibSpec> {
         return None;
     }
     let mut verbatim = false;
-    let mut no_bundle = false;
+    let mut bundle = true;
     let kind = match kind_part {
         None => NativeLibKind::Default,
         Some(raw_kind) => {
@@ -624,7 +690,7 @@ fn parse_native_lib_spec(val: &str) -> Option<NativeLibSpec> {
                 for m in mods.split(',') {
                     match m {
                         "+verbatim" => verbatim = true,
-                        "-bundle" => no_bundle = true,
+                        "-bundle" => bundle = false,
                         _ => {}
                     }
                 }
@@ -641,70 +707,11 @@ fn parse_native_lib_spec(val: &str) -> Option<NativeLibSpec> {
         kind,
         name: clean_name.to_string(),
         verbatim,
-        no_bundle,
+        bundle,
     })
 }
 
-fn resolve_executable(
-    spec: &str,
-    cwd: &Path,
-    path_env: Option<&OsStr>,
-    object_format: ObjectFormat,
-) -> Option<PathBuf> {
-    let has_sep = spec.contains('/') || spec.contains('\\');
-    let try_candidates = |base: &Path| -> Option<PathBuf> {
-        if base.is_file() && is_executable_file(base) {
-            return Some(base.to_path_buf());
-        }
-        if object_format == ObjectFormat::Coff && base.extension().is_none() {
-            for ext in ["exe", "cmd", "bat"] {
-                let with_ext = base.with_extension(ext);
-                if with_ext.is_file() {
-                    return Some(with_ext);
-                }
-            }
-        }
-        if base.is_file() {
-            return Some(base.to_path_buf());
-        }
-        None
-    };
-
-    if has_sep {
-        let abs = absolutize(cwd, Path::new(spec));
-        return try_candidates(&abs);
-    }
-    let raw_path = path_env?;
-    for dir in std::env::split_paths(raw_path) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let cand = dir.join(spec);
-        if let Some(found) = try_candidates(&cand) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn hash_resolved_tool(
-    h: &mut CanonicalHasher,
-    tag: &str,
-    path: &Path,
-    digest_cache: &DigestCache,
-) -> Result<(), &'static str> {
-    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let digest = digest_cache
-        .hash_file(&canon)
-        .map_err(|_| "unresolved-linker")?;
-    h.str(tag)
-        .bytes(&path_to_os_bytes(path))
-        .bytes(&path_to_os_bytes(&canon))
-        .digest(&digest);
-    Ok(())
-}
-
-fn find_native_lib_in_dirs(
+pub fn find_native_lib_in_dirs(
     lib: &NativeLibSpec,
     dirs: &[PathBuf],
     cwd: &Path,
@@ -761,20 +768,27 @@ fn find_native_lib_in_dirs(
     None
 }
 
-fn compute_linker_id(ctx: &LinkInputContext<'_>) -> Result<Digest, &'static str> {
+type LinkIdentity = (Digest, BTreeSet<PathBuf>);
+
+fn compute_linker_id(ctx: &LinkInputContext<'_>) -> Result<LinkIdentity, &'static str> {
+    let no_link = || Ok((Digest::hash_bytes(b"hstn.no-link.v1"), BTreeSet::new()));
     if !ctx.is_linked && !ctx.bundles_native_static {
-        return Ok(Digest::hash_bytes(b"hstn.no-link.v1"));
+        return no_link();
     }
     let has_static_bundle = ctx.bundles_native_static
         && ctx
             .native_libs
             .iter()
-            .any(|l| l.kind == NativeLibKind::Static && !l.no_bundle);
+            .any(|l| l.kind == NativeLibKind::Static && l.bundle);
     if !ctx.is_linked && !has_static_bundle {
-        return Ok(Digest::hash_bytes(b"hstn.no-link.v1"));
+        return no_link();
     }
 
     let mut h = CanonicalHasher::new("hstn.linker.v2");
+    h.digest(&env_digest(LINK_ENV));
+    if ctx.is_linked {
+        hash_xcrun_target(&mut h, ctx.object_format, ctx.digest_cache)?;
+    }
     h.u8(ctx.is_linked as u8)
         .u8(ctx.object_format as u8)
         .u8(ctx.fast_linker as u8)
@@ -804,21 +818,6 @@ fn compute_linker_id(ctx: &LinkInputContext<'_>) -> Result<Digest, &'static str>
                     {
                         hash_resolved_tool(&mut h, "path-ld", &ld, ctx.digest_cache)?;
                     }
-                    for var in [
-                        "DEVELOPER_DIR",
-                        "SDKROOT",
-                        "MACOSX_DEPLOYMENT_TARGET",
-                        "LIBRARY_PATH",
-                        "LD_LIBRARY_PATH",
-                        "DYLD_LIBRARY_PATH",
-                    ] {
-                        h.str(var);
-                        if let Some(v) = std::env::var_os(var) {
-                            h.u8(1).bytes(&path_to_os_bytes(Path::new(&v)));
-                        } else {
-                            h.u8(0);
-                        }
-                    }
                 }
                 ObjectFormat::Coff => {
                     let tool = if ctx.target_triple.contains("gnu") {
@@ -834,20 +833,6 @@ fn compute_linker_id(ctx: &LinkInputContext<'_>) -> Result<Digest, &'static str>
                         hash_resolved_tool(&mut h, "coff-linker", &resolved, ctx.digest_cache)?;
                     } else if tool == "link.exe" {
                         h.str("coff-msvc-autodiscovery");
-                        for var in [
-                            "VCToolsInstallDir",
-                            "VCINSTALLDIR",
-                            "WindowsSdkDir",
-                            "WindowsSDKVersion",
-                            "LIB",
-                        ] {
-                            h.str(var);
-                            if let Some(v) = std::env::var_os(var) {
-                                h.u8(1).bytes(&path_to_os_bytes(Path::new(&v)));
-                            } else {
-                                h.u8(0);
-                            }
-                        }
                     } else {
                         return Err("unresolved-linker");
                     }
@@ -909,11 +894,12 @@ fn compute_linker_id(ctx: &LinkInputContext<'_>) -> Result<Digest, &'static str>
         }
     }
 
+    let mut keyed = BTreeSet::new();
     for lib in ctx.native_libs {
         let relevant = if ctx.is_linked {
             lib.kind != NativeLibKind::Framework
         } else {
-            lib.kind == NativeLibKind::Static && !lib.no_bundle
+            lib.kind == NativeLibKind::Static && lib.bundle
         };
         if !relevant {
             continue;
@@ -929,14 +915,15 @@ fn compute_linker_id(ctx: &LinkInputContext<'_>) -> Result<Digest, &'static str>
                 .u8(lib.kind as u8)
                 .str(&lib.name)
                 .digest(&d);
-        } else if lib.kind == NativeLibKind::Static && !lib.no_bundle {
+            keyed.insert(found);
+        } else if lib.kind == NativeLibKind::Static && lib.bundle {
             return Err("unresolved-native-static-lib");
         } else {
             h.str("system-lib").u8(lib.kind as u8).str(&lib.name);
         }
     }
 
-    Ok(h.finalize())
+    Ok((h.finalize(), keyed))
 }
 
 pub fn path_to_rpath(abs: &Path, bindings: &RootBindings) -> Option<RPath> {
@@ -968,14 +955,6 @@ pub fn path_to_rpath(abs: &Path, bindings: &RootBindings) -> Option<RPath> {
         }
     }
     None
-}
-
-fn strip_verbatim(s: &str) -> Option<String> {
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        Some(format!(r"\\{rest}"))
-    } else {
-        s.strip_prefix(r"\\?\").map(String::from)
-    }
 }
 
 fn clean_root_for_restore(path: &Path) -> Option<String> {
@@ -1139,35 +1118,6 @@ pub fn prepare_compile_args(
         }
     }
     out
-}
-
-pub fn absolutize(cwd: &Path, p: &Path) -> PathBuf {
-    if p.is_absolute() {
-        clean_lexically(p)
-    } else {
-        clean_lexically(&cwd.join(p))
-    }
-}
-
-pub fn clean_lexically(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn find_target_root(start: &Path) -> Option<PathBuf> {
-    start
-        .ancestors()
-        .find(|a| a.join("CACHEDIR.TAG").is_file())
-        .map(Path::to_path_buf)
 }
 
 fn map_crate_type(s: &str) -> Option<CrateType> {
@@ -1370,7 +1320,7 @@ mod tests {
             kind: NativeLibKind::Static,
             name: "foo".into(),
             verbatim: false,
-            no_bundle: false,
+            bundle: true,
         }];
         let dirs = vec![nat.clone()];
 
@@ -1437,6 +1387,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let cache = DigestCache::open(&dir.join("store"));
         let bundle = Digest::hash_bytes(b"bundle");
+        let settings = Settings::load().unwrap();
 
         let check_args: Vec<String> = [
             "hstn-rustc",
@@ -1450,7 +1401,7 @@ mod tests {
         .into_iter()
         .map(String::from)
         .collect();
-        match classify(&check_args, bundle, &dir, &cache) {
+        match classify(&check_args, bundle, &dir, &cache, &settings) {
             CompilePlan::Shareable(job) => {
                 assert_eq!(job.emit_class, EmitClass::CheckMetadata);
                 assert_eq!(job.debug_sharing, DebugSharing::NotLinkedDebug);
@@ -1472,7 +1423,7 @@ mod tests {
         .into_iter()
         .map(String::from)
         .collect();
-        if let CompilePlan::Shareable(job) = classify(&link_args, bundle, &dir, &cache) {
+        if let CompilePlan::Shareable(job) = classify(&link_args, bundle, &dir, &cache, &settings) {
             assert_eq!(job.emit_class, EmitClass::General);
             if host_profile().object_format == ObjectFormat::Elf {
                 assert_eq!(job.debug_sharing, DebugSharing::RemappedElf);

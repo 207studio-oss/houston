@@ -105,7 +105,8 @@ fn synthetic_workspace(mod_count: usize, edited_val: u64) -> Vec<(String, String
     lib_a.push_str(&sum_a);
     files.push(("core_a/src/lib.rs".into(), lib_a));
 
-    let mut lib_b = String::from("pub fn total_b(x: u64) -> u64 { let mut acc = core_a::total_a(x);");
+    let mut lib_b =
+        String::from("pub fn total_b(x: u64) -> u64 { let mut acc = core_a::total_a(x);");
     for i in 0..mod_count {
         lib_b.push_str(&format!(
             " acc = acc.wrapping_add(core_a::m{i}::eval(acc ^ {}));",
@@ -122,7 +123,10 @@ fn synthetic_workspace(mod_count: usize, edited_val: u64) -> Vec<(String, String
 }
 
 fn write_workspace(h: &CompatHarness, name: &str, files: &[(String, String)]) -> PathBuf {
-    let refs: Vec<(&str, &str)> = files.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     h.write_project(name, &refs)
 }
 
@@ -385,7 +389,9 @@ fn main() -> ExitCode {
         std::env::consts::ARCH
     );
     println!();
-    println!("| Scenario | Stock Cargo (median, range) | Houston `hstn` (median, range) | Speedup | Disk (Stock -> Houston) | Houston Events |");
+    println!(
+        "| Scenario | Stock Cargo (median, range) | Houston `hstn` (median, range) | Speedup | Disk (Stock -> Houston) | Houston Events |"
+    );
     println!("| :--- | ---: | ---: | ---: | ---: | :--- |");
 
     let s1_stock = bench_simultaneous_cold(worktrees, trials, mods, &extra_envs, false);

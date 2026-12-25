@@ -1,38 +1,49 @@
 mod buildscript;
+mod freshness;
+mod paths;
 mod plan;
+mod settings;
+mod sysroot;
+mod tools;
 mod trace;
 
 use std::collections::BTreeMap;
 use std::env::consts::EXE_SUFFIX;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read as IoRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use hstn_core::{
-    AdmissionRequest, ArchiveMember, Body, CanonicalHasher, Digest, Generation, Interface, Phase,
-    RPath, Read, Root, RssKey, SessionId, ValidatedGeneration, Warmth,
+    AdmissionRequest, ArchiveMember, Body, CanonicalHasher, Digest, Generation, MemberKind, Phase,
+    RPath, Read, Root, RssKey, ValidatedGeneration, Warmth,
 };
 use hstn_runtime::{
-    CasStore, DigestCache, FsOracle, LeaseTable, RemoteCas, RssStore, SingleflightOutcome,
-    configured_cap_bytes, configured_min_free_disk_bytes, enter_singleflight_with_remote,
-    find_updated_crate_dir, has_active_unit_lock, hstn_home, hydrate_best_fork_session_cached,
-    live_host_budget, prune_incremental_crate_dir, resolve_compiler_driver,
-    snapshot_crate_dir_stamps, snapshot_incremental_session_for_dir,
+    CasStore, DigestCache, FsOracle, LeaseTable, RemoteCas, RssStore, RunEvent,
+    SingleflightOutcome, enter_singleflight_with_remote, find_updated_crate_dir,
+    has_active_unit_lock, hstn_home, hydrate_best_fork_session_cached, live_host_budget,
+    prune_incremental_crate_dir, resolve_compiler_driver, snapshot_crate_dir_stamps,
+    snapshot_incremental_session_for_dir,
 };
 use hstn_sys::{
-    available_disk_bytes, configure_driver_environment, file_stamp, install_new_inode_atomic,
-    is_executable_file, os_bytes_to_path, unique_staging_path, wait_with_maxrss, write_atomic,
+    ObjectFormat, available_disk_bytes, configure_driver_environment, file_stamp, host_profile,
+    install_new_inode_atomic, is_executable_file, os_bytes_to_path, unique_staging_path,
+    wait_with_maxrss, write_atomic,
 };
 use serde_json::{Value, json};
 
+use freshness::{modified_since, start_marker};
+use paths::absolutize;
 use plan::{
-    CompilePlan, DebugSharing, EmitClass, ParsedJob, absolutize, classify,
-    collect_root_byte_variants, path_to_rpath, prepare_compile_args, replace_roots_with_tokens,
+    CompilePlan, DebugSharing, EmitClass, ParsedJob, classify, collect_root_byte_variants,
+    find_native_lib_in_dirs, path_to_rpath, prepare_compile_args, replace_roots_with_tokens,
     restore_root_tokens,
 };
-use trace::{CompileTrace, MAX_TRACE_BYTES, decode_trace};
+use settings::Settings;
+use sysroot::pinned_sysroot;
+use tools::{CODEGEN_ENV, env_digest};
+use trace::{CompileTrace, MAX_TRACE_BYTES, NativeLibKind, TracedOutput, decode_trace};
 
 const INTERNAL_TRACE_ENV: &str = "HSTN_INTERNAL_TRACE";
 const INTERNAL_ARGS_FILE_ENV: &str = "HSTN_INTERNAL_ARGS_FILE";
@@ -43,61 +54,6 @@ const EXIT_FAILURE: i32 = 1;
 
 fn child_exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(EXIT_FAILURE)
-}
-
-#[cfg(target_os = "macos")]
-fn pinned_sysroot() -> io::Result<PathBuf> {
-    let compiled = Path::new(env!("HSTN_PINNED_SYSROOT"));
-    let root = std::env::var_os("HSTN_SYSROOT")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            if compiled.parent()?.file_name()? != "toolchains" {
-                return None;
-            }
-            let home = std::env::var_os("RUSTUP_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::home_dir().map(|p| p.join(".rustup")))?;
-            Some(home.join("toolchains").join(compiled.file_name()?))
-        })
-        .unwrap_or_else(|| compiled.to_owned());
-    for name in [env!("HSTN_DRIVER_DYLIB"), "libLLVM.dylib"] {
-        let lib = root.join("lib").join(name);
-        if !lib.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "missing {}. Set HSTN_SYSROOT to the matching nightly",
-                    lib.display()
-                ),
-            ));
-        }
-    }
-    Ok(root)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn pinned_sysroot() -> PathBuf {
-    if let Some(v) = std::env::var_os("HSTN_SYSROOT")
-        && !v.is_empty()
-    {
-        return PathBuf::from(v);
-    }
-    let compiled = PathBuf::from(env!("HSTN_PINNED_SYSROOT"));
-    if compiled.is_dir() {
-        return compiled;
-    }
-    if let Ok(out) = Command::new("rustc").args(["--print", "sysroot"]).output()
-        && out.status.success()
-        && let Ok(text) = String::from_utf8(out.stdout)
-    {
-        let p = PathBuf::from(text.trim());
-        if p.is_dir() {
-            return p;
-        }
-    }
-    compiled
 }
 
 fn bundle_digest() -> Digest {
@@ -116,18 +72,6 @@ fn with_default_sysroot(raw_args: &[String], sysroot: &Path) -> Vec<String> {
     out.push("--sysroot".to_string());
     out.push(sysroot.display().to_string());
     out
-}
-
-fn log_event(line: &str) {
-    if let Some(path) = std::env::var_os("HSTN_RUN_LOG")
-        && !path.is_empty()
-        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
-    {
-        let mut buf = String::with_capacity(line.len() + 1);
-        buf.push_str(line);
-        buf.push('\n');
-        let _ = f.write_all(buf.as_bytes());
-    }
 }
 
 struct DriverArgsFile(Option<PathBuf>);
@@ -198,12 +142,19 @@ fn run_driver_passthrough(effective_args: &[String], home: &Path, sysroot: &Path
     }
 }
 
-fn run_cached_probe(effective_args: &[String], bundle: Digest, home: &Path, sysroot: &Path) -> i32 {
+fn run_cached_probe(
+    effective_args: &[String],
+    bundle: Digest,
+    home: &Path,
+    sysroot: &Path,
+    target_spec: Option<Digest>,
+) -> i32 {
     let reads_stdin = effective_args[1..].iter().any(|a| a == "-");
     let stdin_bytes = if reads_stdin {
         let mut buf = Vec::new();
-        if io::stdin().read_to_end(&mut buf).is_err() {
-            return run_driver_passthrough(effective_args, home, sysroot);
+        if let Err(err) = io::stdin().read_to_end(&mut buf) {
+            eprintln!("hstn-rustc: cannot read stdin: {err}");
+            return EXIT_FAILURE;
         }
         Some(buf)
     } else {
@@ -214,8 +165,10 @@ fn run_cached_probe(effective_args: &[String], bundle: Digest, home: &Path, sysr
         return run_driver_with_stdin(effective_args, home, sysroot, stdin_bytes.as_deref());
     }
 
-    let mut h = CanonicalHasher::new("hstn.probe_cache.v1");
+    let mut h = CanonicalHasher::new("hstn.probe_cache.v2");
     h.digest(&bundle);
+    h.digest(&env_digest(CODEGEN_ENV));
+    h.opt_digest(target_spec.as_ref());
     h.str(&sysroot.to_string_lossy());
     h.u64(effective_args.len().saturating_sub(1) as u64);
     for a in &effective_args[1..] {
@@ -364,8 +317,7 @@ fn verify_destination_within_root(dest: &Path, root: &Path) -> io::Result<()> {
 struct PlannedOutput {
     dest: PathBuf,
     blob: Digest,
-    executable: bool,
-    is_text: bool,
+    kind: MemberKind,
 }
 
 fn replay_generation(
@@ -378,71 +330,43 @@ fn replay_generation(
     let diag_bytes = store.read_blob(&generation.diagnostics)?;
     let doc: Value = serde_json::from_slice(&diag_bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let outputs = doc["outputs"]
-        .as_array()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing outputs"))?;
+    let stream = |name: &str| {
+        doc[name]
+            .as_str()
+            .map(|text| restore_root_tokens(text, &job.bindings, &job.extra_filename))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("missing replay {name}"))
+            })
+    };
+    let (stdout, stderr) = (stream("stdout")?, stream("stderr")?);
     let target_root = job
         .bindings
         .get(Root::Target)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing target root binding"))?;
     let allow_executable = job.is_linked || job.is_build_script;
 
-    let mut planned: Vec<PlannedOutput> = Vec::with_capacity(outputs.len());
-    for item in outputs {
-        let root_u8 = item["root"]
-            .as_u64()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing output root"))?
-            as u8;
-        let root = Root::from_u8(root_u8)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad root"))?;
-        if root != Root::Target {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "replay output root must be Target",
-            ));
-        }
-        let raw_rel = item["rel"]
-            .as_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing output rel"))?;
-        let blob_hex = item["blob"]
-            .as_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing output blob"))?;
-        let blob = Digest::from_hex(blob_hex)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let declared = generation
-            .body
-            .members
-            .iter()
-            .any(|m| m.name == raw_rel && m.digest == blob);
-        if !declared {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "replay output not declared in generation members",
-            ));
-        }
-        let executable = item["executable"].as_bool().unwrap_or(false);
-        let is_text = item["text"].as_bool().unwrap_or(false);
-        if executable && (!allow_executable || is_text) {
+    let mut planned = Vec::with_capacity(generation.body.members.len());
+    for member in &generation.body.members {
+        if member.kind == MemberKind::Executable && !allow_executable {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "unexpected executable output in replay manifest",
             ));
         }
-        let rel_str = restore_root_tokens(raw_rel, &job.bindings, &job.extra_filename);
-        let rpath = RPath::from_utf8(root, &rel_str)
+        let rel = restore_root_tokens(&member.name, &job.bindings, &job.extra_filename);
+        let rpath = RPath::from_utf8(Root::Target, &rel)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let dest = job.bindings.resolve(&rpath)?;
         verify_destination_within_root(&dest, target_root)?;
         planned.push(PlannedOutput {
             dest,
-            blob,
-            executable,
-            is_text,
+            blob: member.digest,
+            kind: member.kind,
         });
     }
 
     for out in planned {
-        if out.is_text {
+        if out.kind == MemberKind::Text {
             let raw = store.read_blob(&out.blob)?;
             let restored = restore_root_tokens(
                 &String::from_utf8_lossy(&raw),
@@ -452,21 +376,12 @@ fn replay_generation(
             write_atomic(&out.dest, restored.as_bytes())?;
         } else {
             let blob_path = store.blob_path(&out.blob);
-            install_new_inode_atomic(&blob_path, &out.dest, out.executable)?;
+            let executable = out.kind == MemberKind::Executable;
+            install_new_inode_atomic(&blob_path, &out.dest, executable)?;
             digest_cache.seed(&out.dest, out.blob);
         }
     }
 
-    let stdout = restore_root_tokens(
-        doc["stdout"].as_str().unwrap_or_default(),
-        &job.bindings,
-        &job.extra_filename,
-    );
-    let stderr = restore_root_tokens(
-        doc["stderr"].as_str().unwrap_or_default(),
-        &job.bindings,
-        &job.extra_filename,
-    );
     io::stdout().write_all(stdout.as_bytes())?;
     io::stderr().write_all(stderr.as_bytes())?;
     Ok(())
@@ -484,6 +399,60 @@ fn extract_traced_ws_files(trace: &CompileTrace, job: &ParsedJob) -> BTreeMap<RP
     files
 }
 
+fn unshareable(why: &str, path: &Path) -> io::Error {
+    io::Error::other(format!("{why}: {}", path.display()))
+}
+
+fn external_read(
+    job: &ParsedJob,
+    path: &Path,
+    digest: Option<Digest>,
+    started: SystemTime,
+) -> io::Result<Read> {
+    let digest = digest.ok_or_else(|| unshareable("unreadable input", path))?;
+    if modified_since(&fs::metadata(path)?, started)? {
+        return Err(unshareable("input modified during compile", path));
+    }
+    let path = path_to_rpath(path, &job.bindings)
+        .ok_or_else(|| unshareable("input outside all roots", path))?;
+    Ok(Read::File { path, digest })
+}
+
+fn native_archive_reads(
+    digest_cache: &DigestCache,
+    job: &ParsedJob,
+    trace: &CompileTrace,
+    cwd: &Path,
+    started: SystemTime,
+) -> io::Result<Vec<Read>> {
+    let object_format: ObjectFormat = host_profile().object_format;
+    let mut reads = Vec::new();
+    for lib in &trace.native_libs {
+        let enters_output = job.is_linked || (job.bundles_native_static && lib.bundle);
+        if !enters_output || !matches!(lib.kind, NativeLibKind::Static | NativeLibKind::Default) {
+            continue;
+        }
+        match find_native_lib_in_dirs(lib, &job.native_search_dirs, cwd, object_format) {
+            Some(found) => {
+                let is_archive = lib.kind == NativeLibKind::Static
+                    || found.extension().is_some_and(|e| e == "a" || e == "lib");
+                if is_archive && !job.keyed_libs.contains(&found) {
+                    let digest = digest_cache.hash_file(&found).ok();
+                    reads.push(external_read(job, &found, digest, started)?);
+                }
+            }
+            None if lib.kind == NativeLibKind::Static => {
+                return Err(io::Error::other(format!(
+                    "unresolved native static library: {}",
+                    lib.name
+                )));
+            }
+            None => {}
+        }
+    }
+    Ok(reads)
+}
+
 fn ingest_traced_compile(
     store: &CasStore,
     digest_cache: &DigestCache,
@@ -491,28 +460,40 @@ fn ingest_traced_compile(
     trace: &CompileTrace,
     stdout: &[u8],
     stderr: &[u8],
-    session: Option<SessionId>,
-) -> io::Result<Option<Generation>> {
+    started: SystemTime,
+) -> io::Result<Generation> {
     let _gc_lease = store.shared_gc_lease()?;
+    let cwd = std::env::current_dir()?;
 
-    let mut reads: Vec<Read> =
-        Vec::with_capacity(trace.files.len() + trace.absents.len() + trace.envs.len());
+    let mut reads: Vec<Read> = Vec::with_capacity(
+        trace.files.len() + trace.inputs.len() + trace.absents.len() + trace.envs.len(),
+    );
     let mut root_tainted: Vec<Root> = Vec::new();
 
     for (path, digest) in &trace.files {
-        let Some(rpath) = path_to_rpath(path, &job.bindings) else {
-            return Ok(None);
-        };
+        let rpath = path_to_rpath(path, &job.bindings)
+            .ok_or_else(|| unshareable("input outside all roots", path))?;
         reads.push(Read::File {
             path: rpath,
             digest: *digest,
         });
     }
 
+    for (path, digest) in &trace.inputs {
+        reads.push(external_read(job, path, *digest, started)?);
+    }
+    reads.extend(native_archive_reads(
+        digest_cache,
+        job,
+        trace,
+        &cwd,
+        started,
+    )?);
+
     for path in &trace.absents {
-        if let Some(rpath) = path_to_rpath(path, &job.bindings) {
-            reads.push(Read::Absent { path: rpath });
-        }
+        let rpath = path_to_rpath(path, &job.bindings)
+            .ok_or_else(|| unshareable("unmappable absent path", path))?;
+        reads.push(Read::Absent { path: rpath });
     }
 
     for (name, val) in &trace.envs {
@@ -541,67 +522,56 @@ fn ingest_traced_compile(
         });
     }
 
-    let mut artifact_paths: Vec<PathBuf> = Vec::new();
-    let Ok(stdout_str) = std::str::from_utf8(stdout) else {
-        return Ok(None);
+    let stream = |bytes| {
+        std::str::from_utf8(bytes)
+            .map(|text| replace_roots_with_tokens(text, &job.bindings, &job.extra_filename))
+            .map_err(|_| io::Error::other("non-UTF-8 compiler output"))
     };
-    let Ok(stderr_str) = std::str::from_utf8(stderr) else {
-        return Ok(None);
-    };
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    for line in stderr_str
-        .lines()
-        .filter(|l| l.contains("\"$message_type\":\"artifact\""))
-    {
-        if let Ok(v) = serde_json::from_str::<Value>(line)
-            && let Some(p) = v["artifact"].as_str()
-        {
-            let abs = absolutize(&cwd, Path::new(p));
-            if abs.is_file() && !artifact_paths.contains(&abs) {
-                artifact_paths.push(abs);
+    let diag_doc = json!({ "stdout": stream(stdout)?, "stderr": stream(stderr)? });
+
+    if trace.outputs.is_empty() {
+        return Err(io::Error::other("driver reported no outputs"));
+    }
+    let mut artifacts: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    for output in &trace.outputs {
+        let (path, is_dep_info) = match output {
+            TracedOutput::Binary(path) => (path, false),
+            TracedOutput::DepInfo(path) => (path, true),
+            TracedOutput::Stdout => {
+                return Err(io::Error::other("requested output written to stdout"));
             }
-        }
-    }
-    for path in &trace.outputs {
+        };
         let abs = absolutize(&cwd, path);
-        if abs.is_file() && !artifact_paths.contains(&abs) {
-            artifact_paths.push(abs);
+        if !abs.is_file() {
+            return Err(unshareable("requested output not captured", &abs));
         }
-    }
-    if let Some(explicit) = &job.explicit_output
-        && explicit.is_file()
-        && !artifact_paths.contains(explicit)
-    {
-        artifact_paths.push(explicit.clone());
+        artifacts.insert(abs, is_dep_info);
     }
     if job.emit_class != EmitClass::CheckMetadata {
         for obj in rcgu_objects_for(job) {
-            if obj.is_file() && !artifact_paths.contains(&obj) {
-                artifact_paths.push(obj);
+            if obj.is_file() {
+                artifacts.entry(obj).or_insert(false);
             }
         }
     }
-    if artifact_paths.is_empty() {
-        return Ok(None);
-    }
 
     let root_bytes = collect_root_byte_variants(&job.bindings);
-    let mut members: Vec<ArchiveMember> = Vec::new();
-    let mut debug_roots: Vec<Digest> = Vec::new();
-    let mut output_records: Vec<Value> = Vec::new();
-    let mut primary_blob: Option<Digest> = None;
+    let mut members: Vec<ArchiveMember> = Vec::with_capacity(artifacts.len());
 
-    for abs in &artifact_paths {
-        let Some(rpath) = path_to_rpath(abs, &job.bindings) else {
-            return Ok(None);
-        };
-        let is_dep_info = abs.extension().and_then(|e| e.to_str()) == Some("d");
-        let executable = is_executable_file(abs);
-        let blob = if is_dep_info {
+    for (abs, is_dep_info) in &artifacts {
+        let rpath = path_to_rpath(abs, &job.bindings)
+            .filter(|rpath| rpath.root() == Root::Target)
+            .ok_or_else(|| unshareable("output outside the target directory", abs))?;
+        let (blob, kind) = if *is_dep_info {
             let text = fs::read_to_string(abs)?;
             let norm = replace_roots_with_tokens(&text, &job.bindings, &job.extra_filename);
-            store.put_bytes(norm.as_bytes())?
+            (store.put_bytes(norm.as_bytes())?, MemberKind::Text)
         } else {
+            let kind = if is_executable_file(abs) {
+                MemberKind::Executable
+            } else {
+                MemberKind::Data
+            };
             let before_stamp = file_stamp(abs).ok();
             let inline_eligible = job.emit_class == EmitClass::CheckMetadata
                 && before_stamp.is_some_and(|s| s.size <= INLINE_RMETA_SCAN_CAP);
@@ -619,31 +589,18 @@ fn ingest_traced_compile(
             if let Some(before) = before_stamp {
                 digest_cache.seed_if_unchanged(abs, before, digest);
             }
-            digest
+            (digest, kind)
         };
         digest_cache.seed(&store.blob_path(&blob), blob);
-        if primary_blob.is_none() && !is_dep_info {
-            primary_blob = Some(blob);
-        }
-        let name = os_bytes_to_path(rpath.rel_bytes())
-            .ok()
-            .and_then(|p| p.to_str().map(String::from))
-            .unwrap_or_default();
-        let norm_name = replace_roots_with_tokens(&name, &job.bindings, &job.extra_filename);
-        if name.ends_with(".rcgu.o") || name.ends_with(".dwo") || name.ends_with(".pdb") {
-            debug_roots.push(blob);
-        }
+        let name = os_bytes_to_path(rpath.rel_bytes())?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| unshareable("non-UTF-8 output name", abs))?;
         members.push(ArchiveMember {
-            name: norm_name.clone(),
+            name: replace_roots_with_tokens(&name, &job.bindings, &job.extra_filename),
             digest: blob,
+            kind,
         });
-        output_records.push(json!({
-            "root": rpath.root().as_u8(),
-            "rel": norm_name,
-            "blob": blob.to_hex(),
-            "executable": executable,
-            "text": is_dep_info,
-        }));
     }
 
     if job.debug_sharing == DebugSharing::PinTarget && !root_tainted.contains(&Root::Target) {
@@ -655,12 +612,6 @@ fn ingest_traced_compile(
         }
     }
 
-    let rmeta = primary_blob.unwrap_or_else(|| members[0].digest);
-    let diag_doc = json!({
-        "stdout": replace_roots_with_tokens(stdout_str, &job.bindings, &job.extra_filename),
-        "stderr": replace_roots_with_tokens(stderr_str, &job.bindings, &job.extra_filename),
-        "outputs": output_records,
-    });
     let diag_bytes =
         serde_json::to_vec(&diag_doc).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let diagnostics = store.put_bytes(&diag_bytes)?;
@@ -669,14 +620,11 @@ fn ingest_traced_compile(
     let generation = Generation {
         probe: job.probe_id,
         reads,
-        interface: Interface { rmeta },
         body: Body { members },
         diagnostics,
-        session,
-        debug_roots,
     };
     store.publish_generation(&generation)?;
-    Ok(Some(generation))
+    Ok(generation)
 }
 
 fn pump_lines_and_capture<R: IoRead, W: Write>(reader: R, mut out: W) -> Vec<u8> {
@@ -789,14 +737,12 @@ fn build_script_exe_path(job: &ParsedJob) -> PathBuf {
     ))
 }
 
-fn choose_tail_threads(job: &ParsedJob, table: Option<&LeaseTable>) -> usize {
+fn choose_tail_threads(job: &ParsedJob, table: Option<&LeaseTable>, settings: &Settings) -> usize {
     if job.has_explicit_threads || !job.is_workspace_crate || job.is_build_script {
         return 1;
     }
-    if let Ok(raw) = std::env::var("HSTN_TAIL_THREADS")
-        && let Ok(parsed) = raw.trim().parse::<usize>()
-    {
-        return parsed.clamp(1, 16);
+    if let Some(threads) = settings.tail_threads {
+        return threads;
     }
     let Ok(budget) = live_host_budget() else {
         return 1;
@@ -842,57 +788,41 @@ fn rewrite_incremental_arg(args: &[String], isolated_dir: &Path) -> Vec<String> 
     out
 }
 
-struct ShareConfig {
-    remote: Option<RemoteCas>,
-    cap_bytes: u64,
-    min_free_disk_bytes: u64,
-}
-
-impl ShareConfig {
-    fn from_env(home: &Path) -> io::Result<Self> {
-        Ok(Self {
-            remote: RemoteCas::from_env(home)?,
-            cap_bytes: configured_cap_bytes()?,
-            min_free_disk_bytes: configured_min_free_disk_bytes()?,
-        })
-    }
-}
-
 fn run_shareable(
     job: &ParsedJob,
     effective_args: &[String],
     home: &Path,
     sysroot: &Path,
     digest_cache: &DigestCache,
+    settings: &Settings,
 ) -> i32 {
-    let ShareConfig {
-        remote,
-        cap_bytes: cap,
-        min_free_disk_bytes: min_free_disk,
-    } = match ShareConfig::from_env(home) {
-        Ok(config) => config,
+    let remote = match RemoteCas::from_env(home) {
+        Ok(remote) => remote,
         Err(err) => {
             eprintln!("hstn-rustc: {err}");
             return EXIT_FAILURE;
         }
     };
-    let Ok(store) = CasStore::open(home.to_path_buf()) else {
-        log_event(&format!("private {} store-error", job.crate_name));
-        return run_driver_passthrough(effective_args, home, sysroot);
+    let store = match CasStore::open(home.to_path_buf()) {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("hstn-rustc: cannot open store {}: {err}", home.display());
+            return EXIT_FAILURE;
+        }
     };
     let oracle = FsOracle::new(job.bindings.clone(), &store).with_digest_cache(digest_cache);
 
     match enter_singleflight_with_remote(&store, job.probe_id, &oracle, remote.as_ref()) {
         Ok(SingleflightOutcome::Replayed(valid)) => {
-            if replay_generation(&store, digest_cache, job, &valid).is_ok() {
-                if job.is_build_script {
-                    let _ = buildscript::install_trampoline(&build_script_exe_path(job));
-                }
-                log_event(&format!("hit {}", job.crate_name));
-                return EXIT_SUCCESS;
+            if let Err(err) = replay_generation(&store, digest_cache, job, &valid) {
+                eprintln!("hstn-rustc: cannot replay {}: {err}", job.crate_name);
+                return EXIT_FAILURE;
             }
-            log_event(&format!("private {} replay-error", job.crate_name));
-            run_driver_passthrough(effective_args, home, sysroot)
+            if job.is_build_script {
+                let _ = buildscript::install_trampoline(&build_script_exe_path(job));
+            }
+            settings.log(RunEvent::Hit(job.crate_name.clone()));
+            EXIT_SUCCESS
         }
         Ok(SingleflightOutcome::Produce(producer_guard)) => {
             let isolated_inc: Option<PathBuf> = job.incremental_dir.as_deref().and_then(|inc| {
@@ -937,9 +867,7 @@ fn run_shareable(
                 Phase::Front
             };
             let warmth = if forked_base.is_some() {
-                Warmth::Warm {
-                    dirty_cgu_bucket: 1,
-                }
+                Warmth::Warm
             } else {
                 Warmth::Cold
             };
@@ -953,28 +881,31 @@ fn run_shareable(
                 .as_ref()
                 .map(|r| r.predict(rss_key, 128 << 20))
                 .unwrap_or(128 << 20);
-            let lease_table = LeaseTable::open(home).ok();
-            let requested_threads = choose_tail_threads(job, lease_table.as_ref());
-            let (lease_guard, tail_threads) = match lease_table.as_ref().and_then(|table| {
+            let lease_table = LeaseTable::open(home);
+            let requested_threads = choose_tail_threads(job, lease_table.as_ref().ok(), settings);
+            let admission = lease_table.and_then(|table| {
                 let req = AdmissionRequest {
                     unit: job.unit_id,
-                    package_family: job.crate_name.clone(),
                     phase,
                     predicted_bytes: predicted,
                     threads: requested_threads,
                 };
-                table
-                    .admit_adaptive(
-                        &req,
-                        live_host_budget,
-                        Duration::from_millis(10),
-                        Some(Duration::from_secs(3)),
-                    )
-                    .ok()
-                    .map(|(g, _, admitted_threads, _)| (g, admitted_threads))
-            }) {
-                Some((g, t)) => (Some(g), t),
-                None => (None, requested_threads),
+                table.admit_adaptive(
+                    &req,
+                    live_host_budget,
+                    Duration::from_millis(10),
+                    Some(Duration::from_secs(3)),
+                )
+            });
+            let (lease_guard, tail_threads) = match admission {
+                Ok((guard, _, threads, _)) => (Some(guard), threads),
+                Err(err) => {
+                    settings.log(RunEvent::Unleased {
+                        crate_name: job.crate_name.clone(),
+                        reason: err.to_string(),
+                    });
+                    (None, requested_threads)
+                }
             };
 
             let trace_file = unique_staging_path(&home.join("leases"));
@@ -987,6 +918,7 @@ fn run_shareable(
             if let Some(ref iso) = isolated_inc {
                 compile_args = rewrite_incremental_arg(&compile_args, iso);
             }
+            let started = start_marker(&home.join("leases"));
             let result = spawn_driver_traced(&compile_args, home, sysroot, &trace_file);
             drop(lease_guard);
 
@@ -998,15 +930,16 @@ fn run_shareable(
                         if let Some(rss) = &rss_store {
                             let _ = rss.record(rss_key, max_rss);
                         }
-                        let auto_gc = std::env::var_os("HSTN_AUTO_GC").is_none_or(|v| v != "0");
-                        let free_before = available_disk_bytes(home).ok();
-                        let over_cap = store
-                            .estimated_blob_bytes()
-                            .is_some_and(|est| est > cap.saturating_add(cap / 4));
-                        let under_min_free = min_free_disk > 0
-                            && free_before.is_some_and(|free| free < min_free_disk);
-                        if auto_gc && (over_cap || under_min_free) {
-                            let _ = store.try_gc_nonblocking(cap);
+                        let min_free_disk = settings.min_free_disk_bytes;
+                        if settings.auto_gc {
+                            let under_min_free = min_free_disk > 0
+                                && available_disk_bytes(home)
+                                    .is_ok_and(|free| free < min_free_disk);
+                            let _ = if under_min_free {
+                                store.try_gc_nonblocking(settings.cap_bytes)
+                            } else {
+                                store.gc_if_over_cap(settings.cap_bytes)
+                            };
                         }
                         let low_disk = min_free_disk > 0
                             && available_disk_bytes(home)
@@ -1017,16 +950,18 @@ fn run_shareable(
                                 let _ = fs::remove_dir_all(iso);
                             }
                             if forked_base.is_some() {
-                                log_event(&format!("fork-hit {}", job.crate_name));
+                                settings.log(RunEvent::ForkHit(job.crate_name.clone()));
                             }
-                            log_event(&format!("private {} low-disk", job.crate_name));
+                            settings.log(RunEvent::Private {
+                                crate_name: job.crate_name.clone(),
+                                reason: "low-disk".into(),
+                            });
                         } else {
-                            let parsed_trace: Option<CompileTrace> =
-                                read_bounded_trace(&trace_file).ok();
+                            let parsed_trace = read_bounded_trace(&trace_file);
                             let snapshot = match (
                                 isolated_inc.is_none(),
                                 job.incremental_dir.as_deref(),
-                                parsed_trace.as_ref(),
+                                parsed_trace.as_ref().ok(),
                             ) {
                                 (true, Some(inc), Some(trace)) => {
                                     let ws_files = extract_traced_ws_files(trace, job);
@@ -1072,39 +1007,46 @@ fn run_shareable(
                                 let _ = fs::remove_dir_all(iso);
                             }
                             if forked_base.is_some() {
-                                log_event(&format!("fork-hit {}", job.crate_name));
+                                settings.log(RunEvent::ForkHit(job.crate_name.clone()));
                             }
-                            published_gen = parsed_trace
-                                .as_ref()
-                                .filter(|_| exit == EXIT_SUCCESS)
-                                .and_then(|trace| {
+                            let ingested = if exit == EXIT_SUCCESS {
+                                parsed_trace.and_then(|trace| {
                                     ingest_traced_compile(
                                         &store,
                                         digest_cache,
                                         job,
-                                        trace,
+                                        &trace,
                                         &stdout,
                                         &stderr,
-                                        new_session,
+                                        started?,
                                     )
-                                    .ok()
-                                    .flatten()
-                                });
+                                })
+                            } else {
+                                Err(io::Error::other("session snapshot rejected"))
+                            };
                             if job.is_build_script {
                                 let _ =
                                     buildscript::install_trampoline(&build_script_exe_path(job));
                             }
-                            if published_gen.is_some() {
-                                log_event(&format!("miss {}", job.crate_name));
-                            } else {
-                                log_event(&format!("private {} unshareable", job.crate_name));
+                            match ingested {
+                                Ok(generation) => {
+                                    settings.log(RunEvent::Miss(job.crate_name.clone()));
+                                    published_gen = Some(generation);
+                                }
+                                Err(err) => settings.log(RunEvent::Private {
+                                    crate_name: job.crate_name.clone(),
+                                    reason: format!("unshareable: {err}"),
+                                }),
                             }
                         }
                     } else {
                         if let Some(ref iso) = isolated_inc {
                             let _ = fs::remove_dir_all(iso);
                         }
-                        log_event(&format!("private {} error", job.crate_name));
+                        settings.log(RunEvent::Private {
+                            crate_name: job.crate_name.clone(),
+                            reason: "error".into(),
+                        });
                     }
                     let _ = fs::remove_file(&trace_file);
                     drop(producer_guard);
@@ -1125,9 +1067,12 @@ fn run_shareable(
                 }
             }
         }
-        Err(_) => {
-            log_event(&format!("private {} singleflight-error", job.crate_name));
-            run_driver_passthrough(effective_args, home, sysroot)
+        Err(err) => {
+            eprintln!(
+                "hstn-rustc: singleflight for {} failed: {err}",
+                job.crate_name
+            );
+            EXIT_FAILURE
         }
     }
 }
@@ -1137,6 +1082,13 @@ fn main() {
 }
 
 fn run() -> i32 {
+    let settings = match Settings::load() {
+        Ok(settings) => settings,
+        Err(err) => {
+            eprintln!("hstn-rustc: {err}");
+            return EXIT_FAILURE;
+        }
+    };
     let home = match hstn_home() {
         Ok(home) => home,
         Err(err) => {
@@ -1153,6 +1105,7 @@ fn run() -> i32 {
             os_args.into_iter().skip(1).collect(),
             home,
             bundle_digest(),
+            &settings,
         );
     }
 
@@ -1160,7 +1113,6 @@ fn run() -> i32 {
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-    #[cfg(target_os = "macos")]
     let sysroot = match pinned_sysroot() {
         Ok(root) => root,
         Err(err) => {
@@ -1168,24 +1120,27 @@ fn run() -> i32 {
             return EXIT_FAILURE;
         }
     };
-    #[cfg(not(target_os = "macos"))]
-    let sysroot = pinned_sysroot();
     let effective_args = with_default_sysroot(&raw_args, &sysroot);
     let bundle = bundle_digest();
     let digest_cache = DigestCache::open(&home);
 
-    match classify(&effective_args, bundle, &sysroot, &digest_cache) {
-        CompilePlan::Probe => {
-            log_event("probe");
-            run_cached_probe(&effective_args, bundle, &home, &sysroot)
+    match classify(&effective_args, bundle, &sysroot, &digest_cache, &settings) {
+        CompilePlan::Probe { target_spec } => {
+            settings.log(RunEvent::Probe);
+            run_cached_probe(&effective_args, bundle, &home, &sysroot, target_spec)
         }
         CompilePlan::Private { crate_name, reason } => {
-            log_event(&format!("private {crate_name} {reason}"));
+            settings.log(RunEvent::Private { crate_name, reason });
             run_driver_passthrough(&effective_args, &home, &sysroot)
         }
-        CompilePlan::Shareable(job) => {
-            run_shareable(&job, &effective_args, &home, &sysroot, &digest_cache)
-        }
+        CompilePlan::Shareable(job) => run_shareable(
+            &job,
+            &effective_args,
+            &home,
+            &sysroot,
+            &digest_cache,
+            &settings,
+        ),
     }
 }
 
@@ -1233,12 +1188,26 @@ mod tests {
                 PathBuf::from("src/lib.rs"),
                 Digest::hash_bytes(b"fn a() {}"),
             )],
+            inputs: vec![
+                (PathBuf::from("data.txt"), Some(Digest::hash_bytes(b"data"))),
+                (PathBuf::from("assets"), None),
+            ],
             absents: vec![PathBuf::from("src/missing.rs")],
             envs: vec![
                 ("FOO".into(), Some(Digest::hash_bytes(b"bar"))),
                 ("UNSET".into(), None),
             ],
-            outputs: vec![PathBuf::from("target/debug/deps/libdemo.rmeta")],
+            native_libs: vec![trace::NativeLibSpec {
+                name: "val".into(),
+                kind: NativeLibKind::Static,
+                verbatim: false,
+                bundle: true,
+            }],
+            outputs: vec![
+                TracedOutput::Binary(PathBuf::from("target/debug/deps/libdemo.rmeta")),
+                TracedOutput::DepInfo(PathBuf::from("target/debug/deps/demo.d")),
+                TracedOutput::Stdout,
+            ],
         };
         let encoded = trace::encode_trace(&sample).unwrap();
         let decoded = trace::decode_trace(&encoded).unwrap();
@@ -1298,7 +1267,6 @@ mod tests {
         let store = CasStore::open(dir.join("home")).unwrap();
         let digest_cache = DigestCache::open(&dir.join("home"));
         let blob = store.put_bytes(b"rmeta").unwrap();
-        let undeclared = store.put_bytes(b"secret").unwrap();
         let bindings = hstn_runtime::RootBindings::new()
             .with_root(Root::Ws, &ws)
             .with_root(Root::Target, &tgt);
@@ -1324,28 +1292,29 @@ mod tests {
             is_workspace_crate: true,
             has_explicit_threads: false,
             use_fast_linker: false,
+            bundles_native_static: false,
+            native_search_dirs: Vec::new(),
+            keyed_libs: Default::default(),
         };
 
-        let cases = [
-            json!({"stdout":"","stderr":"","outputs":[{"root":Root::Ws.as_u8(),"rel":"pwn.rs","blob":blob.to_hex(),"executable":false,"text":false}]}),
-            json!({"stdout":"","stderr":"","outputs":[{"root":Root::Target.as_u8(),"rel":"libdemo.rmeta","blob":undeclared.to_hex(),"executable":false,"text":false}]}),
-            json!({"stdout":"","stderr":"","outputs":[{"root":Root::Target.as_u8(),"rel":"libdemo.rmeta","blob":blob.to_hex(),"executable":true,"text":false}]}),
-        ];
-        for doc in cases {
-            let diag = store.put_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let diagnostics = store
+            .put_bytes(&serde_json::to_vec(&json!({"stdout":"","stderr":""})).unwrap())
+            .unwrap();
+        for (name, kind) in [
+            ("../ws/pwn.rs", MemberKind::Data),
+            ("libdemo.rmeta", MemberKind::Executable),
+        ] {
             let generation = Generation {
                 probe: probe_id,
                 reads: vec![],
-                interface: Interface { rmeta: blob },
                 body: Body {
                     members: vec![ArchiveMember {
-                        name: "libdemo.rmeta".into(),
+                        name: name.into(),
                         digest: blob,
+                        kind,
                     }],
                 },
-                diagnostics: diag,
-                session: None,
-                debug_roots: vec![],
+                diagnostics,
             };
             let valid = hstn_core::validate(generation, &oracle).unwrap();
             assert!(replay_generation(&store, &digest_cache, &job, &valid).is_err());

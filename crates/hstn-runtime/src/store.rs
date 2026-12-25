@@ -55,24 +55,32 @@ impl<'a> VerifiedBytes<'a> {
         self.bytes
     }
 
-    pub(crate) fn install(&self, dst: &Path) -> io::Result<bool> {
+    pub(crate) fn install_beside(&self, dst: &Path) -> io::Result<bool> {
+        self.install(dst, object_parent(dst)?)
+    }
+
+    pub(crate) fn install(&self, dst: &Path, staging_dir: &Path) -> io::Result<bool> {
         if object_is_intact(dst, &self.digest) {
             return Ok(false);
         }
-        let parent = dst.parent().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("object path has no parent: {}", dst.display()),
-            )
-        })?;
-        fs::create_dir_all(parent)?;
-        let staged = unique_staging_path(parent);
+        fs::create_dir_all(object_parent(dst)?)?;
+        fs::create_dir_all(staging_dir)?;
+        let staged = unique_staging_path(staging_dir);
         if let Err(err) = fs::write(&staged, self.bytes) {
             let _ = fs::remove_file(&staged);
             return Err(err);
         }
         replace_with_verified_staged(&staged, dst, &self.digest)
     }
+}
+
+fn object_parent(path: &Path) -> io::Result<&Path> {
+    path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("object path has no parent: {}", path.display()),
+        )
+    })
 }
 
 pub(crate) fn object_is_intact(path: &Path, digest: &Digest) -> bool {
@@ -224,7 +232,7 @@ impl CasStore {
 
     fn install_verified_bytes(&self, object: &VerifiedBytes<'_>) -> io::Result<Digest> {
         let digest = object.digest();
-        if object.install(&self.blob_path(&digest))? {
+        if object.install(&self.blob_path(&digest), &self.staging_dir())? {
             let size = i64::try_from(object.bytes().len()).unwrap_or(i64::MAX);
             self.append_stats_delta(size, 1, 0, 0);
         }
@@ -241,13 +249,14 @@ impl CasStore {
         src: &Path,
         needles: &[(T, Vec<u8>)],
     ) -> io::Result<(Digest, Vec<T>)> {
-        let staging_dir = self.root.join("blobs").join(".staging");
+        let staging_dir = self.staging_dir();
         fs::create_dir_all(&staging_dir)?;
         let staged = unique_staging_path(&staging_dir);
-        let scanned = match try_clone_new_inode(src, &staged) {
-            Some(_) => scan_file_streaming(&staged, needles)
-                .and_then(|(digest, matched)| Ok((digest, matched, fs::metadata(&staged)?.len()))),
-            None => copy_and_scan_streaming(src, &staged, needles),
+        let scanned = if try_clone_new_inode(src, &staged) {
+            scan_file_streaming(&staged, needles)
+                .and_then(|(digest, matched)| Ok((digest, matched, fs::metadata(&staged)?.len())))
+        } else {
+            copy_and_scan_streaming(src, &staged, needles)
         };
         let (digest, matched, size) = match scanned {
             Ok(scanned) => scanned,
@@ -472,6 +481,17 @@ impl CasStore {
     pub fn gc(&self, cap_bytes: u64) -> io::Result<GcReport> {
         let _lock = FileLock::acquire_exclusive(&self.gc_lock_path())?;
         self.gc_locked(cap_bytes)
+    }
+
+    pub fn gc_if_over_cap(&self, cap_bytes: u64) -> io::Result<Option<GcReport>> {
+        let threshold = cap_bytes.saturating_add(cap_bytes / 4);
+        if self
+            .estimated_blob_bytes()
+            .is_none_or(|estimate| estimate <= threshold)
+        {
+            return Ok(None);
+        }
+        self.try_gc_nonblocking(cap_bytes)
     }
 
     pub fn try_gc_nonblocking(&self, cap_bytes: u64) -> io::Result<Option<GcReport>> {
@@ -702,8 +722,7 @@ impl CasStore {
     }
 
     fn clean_staging_dir(&self) {
-        let staging_dir = self.root.join("blobs").join(".staging");
-        let Ok(rd) = fs::read_dir(&staging_dir) else {
+        let Ok(rd) = fs::read_dir(self.staging_dir()) else {
             return;
         };
         for entry in rd.filter_map(Result::ok) {
@@ -715,6 +734,10 @@ impl CasStore {
                 let _ = remove_read_only_file(&entry.path());
             }
         }
+    }
+
+    fn staging_dir(&self) -> PathBuf {
+        self.root.join("blobs").join(".staging")
     }
 
     pub(crate) fn probe_lock_path(&self, probe: ProbeId) -> PathBuf {

@@ -38,16 +38,21 @@ fn main() {
     println!("cargo:rustc-env=HSTN_PINNED_SYSROOT={sysroot}");
     println!("cargo:rustc-env=HSTN_BUNDLE_HEX={hex}");
 
-    #[cfg(target_os = "macos")]
-    {
-        let driver = std::fs::read_dir(format!("{sysroot}/lib"))
-            .expect("read rustc library directory")
-            .flatten()
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .find(|name| name.starts_with("librustc_driver-") && name.ends_with(".dylib"))
-            .expect("missing librustc_driver dylib");
-        println!("cargo:rustc-env=HSTN_DRIVER_DYLIB={driver}");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").expect("missing CARGO_CFG_TARGET_OS");
+    let (dir, prefix, suffix) = match target_os.as_str() {
+        "windows" => ("bin", "rustc_driver-", ".dll"),
+        "macos" => ("lib", "librustc_driver-", ".dylib"),
+        _ => ("lib", "librustc_driver-", ".so"),
+    };
+    let driver = std::fs::read_dir(format!("{sysroot}/{dir}"))
+        .expect("read rustc library directory")
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .find(|name| name.starts_with(prefix) && name.ends_with(suffix))
+        .expect("missing rustc_driver library");
+    println!("cargo:rustc-env=HSTN_DRIVER_LIB={dir}/{driver}");
+    let unix = env::var("CARGO_CFG_TARGET_FAMILY").is_ok_and(|f| f.split(',').any(|v| v == "unix"));
+    if unix && target_os != "macos" {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{sysroot}/lib");
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{sysroot}/lib");
 }

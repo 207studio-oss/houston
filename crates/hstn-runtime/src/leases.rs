@@ -14,10 +14,11 @@ use hstn_sys::{FileLock, memory_snapshot, write_atomic};
 const DEFAULT_HEADROOM_BYTES: u64 = 2 << 30;
 const DEFAULT_SWAP_CEILING_BYTES: u64 = 4 << 30;
 const LEASE_MAGIC: &[u8; 4] = b"HLSE";
-const LEASE_VERSION: u8 = 1;
+const LEASE_VERSION: u8 = 2;
+const LEASE_RECORD_LEN: usize = 50;
 const RSS_MAGIC: &[u8; 4] = b"HRSS";
-const RSS_VERSION: u32 = 1;
-const RSS_RECORD_LEN: usize = 51;
+const RSS_VERSION: u32 = 2;
+const RSS_RECORD_LEN: usize = 50;
 
 pub struct LeaseGuard {
     lock: Option<FileLock>,
@@ -103,7 +104,6 @@ impl LeaseTable {
             AdmissionDecision::Admit | AdmissionDecision::AdmitOversizedSolo => {
                 let lease = Lease {
                     unit: req.unit,
-                    package_family: req.package_family.clone(),
                     phase: req.phase,
                     bytes: req.predicted_bytes,
                     threads: req.threads.max(1),
@@ -149,7 +149,6 @@ impl LeaseTable {
                         let _coord = FileLock::acquire_exclusive(&self.coord_lock_path())?;
                         let lease = Lease {
                             unit: effective.unit,
-                            package_family: effective.package_family.clone(),
                             phase: effective.phase,
                             bytes: effective.predicted_bytes,
                             threads: 1,
@@ -290,14 +289,7 @@ impl RssStore {
         let mut h = CanonicalHasher::new("hstn.rss.v1");
         h.digest(&key.unit.0);
         h.u8(key.phase as u8);
-        match key.warmth {
-            Warmth::Cold => {
-                h.u8(0);
-            }
-            Warmth::Warm { dirty_cgu_bucket } => {
-                h.u8(1).u8(dirty_cgu_bucket);
-            }
-        }
+        h.u8(warmth_tag(key.warmth));
         h.finalize().to_hex()
     }
 
@@ -312,36 +304,27 @@ impl RssStore {
     }
 }
 
-fn encode_lease_bin(lease: &Lease) -> Vec<u8> {
-    let fam = lease.package_family.as_bytes();
-    let mut out = Vec::with_capacity(4 + 1 + 32 + 1 + 8 + 4 + 4 + fam.len());
-    out.extend_from_slice(LEASE_MAGIC);
-    out.push(LEASE_VERSION);
-    out.extend_from_slice(lease.unit.0.as_bytes());
-    out.push(lease.phase as u8);
-    out.extend_from_slice(&lease.bytes.to_le_bytes());
-    out.extend_from_slice(&(lease.threads.max(1) as u32).to_le_bytes());
-    out.extend_from_slice(&(fam.len() as u32).to_le_bytes());
-    out.extend_from_slice(fam);
-    out
+fn encode_lease_bin(lease: &Lease) -> [u8; LEASE_RECORD_LEN] {
+    let mut buf = [0u8; LEASE_RECORD_LEN];
+    buf[0..4].copy_from_slice(LEASE_MAGIC);
+    buf[4] = LEASE_VERSION;
+    buf[5..37].copy_from_slice(lease.unit.0.as_bytes());
+    buf[37] = lease.phase as u8;
+    buf[38..46].copy_from_slice(&lease.bytes.to_le_bytes());
+    buf[46..50].copy_from_slice(&(lease.threads.max(1) as u32).to_le_bytes());
+    buf
 }
 
 fn decode_lease_bin(bytes: &[u8]) -> Option<Lease> {
-    if bytes.len() < 54 || &bytes[0..4] != LEASE_MAGIC || bytes[4] != LEASE_VERSION {
+    if bytes.len() != LEASE_RECORD_LEN || &bytes[0..4] != LEASE_MAGIC || bytes[4] != LEASE_VERSION {
         return None;
     }
     let unit_bytes: [u8; 32] = bytes[5..37].try_into().ok()?;
     let phase = decode_phase(bytes[37])?;
     let mem_bytes = u64::from_le_bytes(bytes[38..46].try_into().ok()?);
     let threads = u32::from_le_bytes(bytes[46..50].try_into().ok()?).max(1) as usize;
-    let fam_len = u32::from_le_bytes(bytes[50..54].try_into().ok()?) as usize;
-    if bytes.len() != 54 + fam_len {
-        return None;
-    }
-    let package_family = std::str::from_utf8(&bytes[54..]).ok()?.to_string();
     Some(Lease {
         unit: UnitId(Digest::from_bytes(unit_bytes)),
-        package_family,
         phase,
         bytes: mem_bytes,
         threads,
@@ -356,6 +339,13 @@ fn decode_phase(tag: u8) -> Option<Phase> {
     }
 }
 
+fn warmth_tag(warmth: Warmth) -> u8 {
+    match warmth {
+        Warmth::Cold => 0,
+        Warmth::Warm => 1,
+    }
+}
+
 fn encode_rss_record(key: RssKey, bytes: u64) -> [u8; RSS_RECORD_LEN] {
     let mut buf = [0u8; RSS_RECORD_LEN];
     buf[0..4].copy_from_slice(RSS_MAGIC);
@@ -363,16 +353,7 @@ fn encode_rss_record(key: RssKey, bytes: u64) -> [u8; RSS_RECORD_LEN] {
     buf[8..16].copy_from_slice(&bytes.to_le_bytes());
     buf[16..48].copy_from_slice(key.unit.0.as_bytes());
     buf[48] = key.phase as u8;
-    match key.warmth {
-        Warmth::Cold => {
-            buf[49] = 0;
-            buf[50] = 0;
-        }
-        Warmth::Warm { dirty_cgu_bucket } => {
-            buf[49] = 1;
-            buf[50] = dirty_cgu_bucket;
-        }
-    }
+    buf[49] = warmth_tag(key.warmth);
     buf
 }
 
@@ -388,9 +369,7 @@ fn decode_rss_record(bytes: &[u8]) -> Option<(RssKey, u64)> {
     let phase = decode_phase(bytes[48])?;
     let warmth = match bytes[49] {
         0 => Warmth::Cold,
-        1 => Warmth::Warm {
-            dirty_cgu_bucket: bytes[50],
-        },
+        1 => Warmth::Warm,
         _ => return None,
     };
     Some((

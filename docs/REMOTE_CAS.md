@@ -17,7 +17,7 @@ hstn serve --bind 127.0.0.1:7878 --dir /srv/hstn-cas --token "replace-with-stron
 Defaults when omitted:
 - `--bind`: `127.0.0.1:7878`
 - `--dir`: `$HSTN_HOME/remote-server`
-- `--token`: `HSTN_SERVE_TOKEN` environment variable (or unauthenticated if unset)
+- `--token`: `HSTN_SERVE_TOKEN` environment variable (if unset, the server is unauthenticated and only a loopback `--bind` is accepted)
 
 ### 2. Connect Writers (CI / Warm Workstations)
 
@@ -63,15 +63,31 @@ hstn cargo build
 
 ## HTTP Wire Protocol (`/v1`)
 
-All endpoints accept an optional `Authorization: Bearer <token>` header (verified with constant-time comparison when `--token` is configured):
+When `--token` is configured, every endpoint (including `/v1/health`) requires `Authorization: Bearer <token>`, verified with constant-time comparison:
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/v1/health` | Health probe (`200 OK`) |
+| `GET` / `HEAD` | `/v1/health` | Health probe (`200 OK`, or `401` for a missing or wrong token) |
 | `HEAD` / `GET` / `PUT` | `/v1/blobs/<blake3-hex>` | Check, fetch, or upload an immutable BLAKE3 blob (server verifies hash on `PUT`) |
 | `GET` / `PUT` | `/v1/probes/<probe-hex>` | Read or atomically merge generation digests in a probe index (`HSTN-INDEX-1`) |
 | `GET` / `PUT` | `/v1/scripts/<script-key-hex>/<entry-hex>` | Fetch or publish a portable `build.rs` manifest |
 | `GET` / `PUT` | `/v1/scripts/<script-key-hex>/index` | Read or atomically merge portable `build.rs` entry indices |
+
+### Index merge
+
+The server owns index merging. An HTTP writer sends `PUT` with an index that holds only its new entry, without reading the index first. The server merges it, newest first, into the stored index under a lock, so concurrent writers cannot push each other down with stale copies. A `file://` remote has no server, so the client itself reads, merges and writes under a file lock.
+
+### Health check
+
+The client sends an authenticated `GET /v1/health` under the URL's path prefix and reports:
+
+| Response | State |
+| :--- | :--- |
+| `200` | reachable |
+| `401` | unauthorized (`HSTN_REMOTE_TOKEN` is missing or wrong) |
+| anything else, or no HTTP response | unreachable |
+
+A `file://` remote is reachable when its directory exists.
 
 Server guardrails:
 - Maximum HTTP header size: `16 KiB`
@@ -82,6 +98,7 @@ Server guardrails:
 
 ## Security Policy for Remote Auth
 
+- **Token required off loopback**: `hstn serve` refuses to start without a token when the bind address resolves to any non-loopback address, including the wildcards `0.0.0.0` and `[::]`. There is no opt-out. Without a token it listens only on loopback addresses such as `127.0.0.1` or `[::1]`.
 - **Plaintext bearer token guardrail**: `RemoteConfig` refuses to send `HSTN_REMOTE_TOKEN` over plaintext `http://` to non-loopback hosts by default.
   - Recommended production setup: terminate TLS in front of `hstn serve` (e.g., Caddy, Nginx, Tailscale, WireGuard, or SSH port-forwarding to `127.0.0.1:7878`).
   - For trusted private VPCs or LAN benchmarks without TLS, explicitly opt in with `HSTN_REMOTE_ALLOW_INSECURE_TOKEN=1`.

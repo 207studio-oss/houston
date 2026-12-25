@@ -8,8 +8,9 @@ pub mod validate;
 pub use codec::{CodecError, decode_generation, decode_session, encode_generation, encode_session};
 pub use digest::{CanonicalHasher, Digest, DigestError, decode_hex, encode_hex};
 pub use model::{
-    ArchiveMember, Body, CrateType, ExternMap, Generation, Interface, InterfaceId, ProbeId,
-    ProbeSpec, Read, SCHEMA_VERSION, Session, SessionId, TargetKind, UnitId, UnitSpec,
+    ArchiveMember, Body, CrateType, ExternMap, Generation, InterfaceId, MemberKind,
+    PackageIdentity, ProbeId, ProbeSpec, Read, SCHEMA_VERSION, Session, SessionId, TargetKind,
+    UnitId, UnitSpec,
 };
 pub use path::{ArgToken, RPath, RPathError, Root};
 pub use sched::{
@@ -62,9 +63,17 @@ mod tests {
         Digest::hash_bytes(tag.as_bytes())
     }
 
+    fn cargo_package(name: &str, version: &str) -> PackageIdentity {
+        PackageIdentity::Cargo {
+            name: name.into(),
+            version: version.into(),
+        }
+    }
+
     fn sample_unit(kind: TargetKind, crate_types: &[CrateType]) -> UnitSpec {
         UnitSpec {
             pkg: "demo".into(),
+            package: cargo_package("demo", "1.0.0"),
             target_kind: kind,
             demanded_crate_types: crate_types.iter().copied().collect(),
             profile: "dev".into(),
@@ -119,22 +128,21 @@ mod tests {
         let generation = Generation {
             probe,
             reads,
-            interface: Interface { rmeta },
             body: Body {
                 members: vec![
                     ArchiveMember {
                         name: "debug/deps/libdemo.rmeta".into(),
                         digest: rmeta,
+                        kind: MemberKind::Data,
                     },
                     ArchiveMember {
                         name: "debug/deps/demo.cgu.0.rcgu.o".into(),
                         digest: object,
+                        kind: MemberKind::Data,
                     },
                 ],
             },
             diagnostics: diag,
-            session: Some(SessionId(d("sess-1"))),
-            debug_roots: vec![object],
         };
 
         let mut oracle = MockOracle::default();
@@ -226,13 +234,12 @@ mod tests {
     }
 
     #[test]
-    fn required_blobs_lists_shared_digests_once() {
-        let (generation, _) = sample_generation_and_oracle();
-        assert_eq!(
-            generation.interface.rmeta,
-            generation.body.members[0].digest
-        );
-        assert_eq!(generation.debug_roots[0], generation.body.members[1].digest);
+    fn required_blobs_lists_diagnostics_and_each_member_digest_once() {
+        let (mut generation, _) = sample_generation_and_oracle();
+        generation
+            .body
+            .members
+            .push(generation.body.members[0].clone());
         let blobs: Vec<Digest> = generation.required_blobs().into_iter().collect();
         let mut expected = vec![d("rmeta"), d("cgu-0"), d("diag")];
         expected.sort();
@@ -245,6 +252,36 @@ mod tests {
         let with_staticlib =
             sample_unit(TargetKind::Lib, &[CrateType::Rlib, CrateType::Staticlib]).unit_id();
         assert_ne!(rlib_only, with_staticlib);
+    }
+
+    #[test]
+    fn package_identity_distinguishes_unit_ids_of_one_crate_name() {
+        let packages = [
+            cargo_package("demo", "1.0.0"),
+            cargo_package("demo", "2.0.0"),
+            cargo_package("demo-fork", "1.0.0"),
+            PackageIdentity::Raw { metadata: None },
+            PackageIdentity::Raw {
+                metadata: Some(String::new()),
+            },
+            PackageIdentity::Raw {
+                metadata: Some("a".into()),
+            },
+            PackageIdentity::Raw {
+                metadata: Some("b".into()),
+            },
+        ];
+        let ids: BTreeSet<UnitId> = packages
+            .iter()
+            .map(|package| {
+                UnitSpec {
+                    package: package.clone(),
+                    ..sample_unit(TargetKind::Lib, &[CrateType::Rlib])
+                }
+                .unit_id()
+            })
+            .collect();
+        assert_eq!(ids.len(), packages.len());
     }
 
     #[test]
@@ -291,14 +328,9 @@ mod tests {
     }
 
     #[test]
-    fn admission_serializes_heavy_siblings_and_admits_oversized_solo() {
+    fn admission_bounds_reserved_bytes_and_threads_and_admits_oversized_solo() {
         let lib_unit = sample_unit(TargetKind::Lib, &[CrateType::Rlib]).unit_id();
         let test_unit = sample_unit(TargetKind::Test, &[CrateType::Bin]).unit_id();
-        let other_unit = UnitSpec {
-            pkg: "other".into(),
-            ..sample_unit(TargetKind::Lib, &[CrateType::Rlib])
-        }
-        .unit_id();
 
         let budget = Budget {
             total_bytes: 16 << 30,
@@ -313,7 +345,6 @@ mod tests {
 
         let huge_req = AdmissionRequest {
             unit: test_unit,
-            package_family: "demo".into(),
             phase: Phase::Front,
             predicted_bytes: 14 << 30,
             threads: 1,
@@ -325,48 +356,13 @@ mod tests {
 
         let active = vec![Lease {
             unit: lib_unit,
-            package_family: "demo".into(),
             phase: Phase::Front,
             bytes: 6 << 30,
             threads: 1,
         }];
-        let sibling_req = AdmissionRequest {
-            unit: test_unit,
-            package_family: "demo".into(),
-            phase: Phase::Front,
-            predicted_bytes: 7 << 30,
-            threads: 1,
-        };
-        assert_eq!(
-            evaluate_admission(&budget, &active, &sibling_req),
-            AdmissionDecision::Wait(WaitReason::SiblingSerialized)
-        );
-
-        let small_other = AdmissionRequest {
-            unit: other_unit,
-            package_family: "other".into(),
-            phase: Phase::Front,
-            predicted_bytes: 1 << 30,
-            threads: 1,
-        };
-        assert_eq!(
-            evaluate_admission(&budget, &active, &small_other),
-            AdmissionDecision::Admit
-        );
-
-        let wide_other = AdmissionRequest {
-            threads: 4,
-            ..small_other
-        };
-        assert_eq!(
-            evaluate_admission(&budget, &active, &wide_other),
-            AdmissionDecision::Wait(WaitReason::CpuSlotsFull)
-        );
-
         let fills_limit = AdmissionRequest {
-            threads: 1,
             predicted_bytes: 6 << 30,
-            ..wide_other
+            ..huge_req
         };
         assert_eq!(
             evaluate_admission(&budget, &active, &fills_limit),
@@ -379,6 +375,14 @@ mod tests {
         assert_eq!(
             evaluate_admission(&budget, &active, &exceeds_limit),
             AdmissionDecision::Wait(WaitReason::MemoryBudget)
+        );
+        let too_wide = AdmissionRequest {
+            threads: 4,
+            ..fills_limit
+        };
+        assert_eq!(
+            evaluate_admission(&budget, &active, &too_wide),
+            AdmissionDecision::Wait(WaitReason::CpuSlotsFull)
         );
     }
 
@@ -399,12 +403,38 @@ mod tests {
         );
 
         let sess = Session {
-            base: Some(SessionId(d("base"))),
             depgraph: d("dg"),
             qcache: d("qc"),
             products: vec![d("p1"), d("p2")],
         };
-        assert_eq!(decode_session(&encode_session(&sess)), Ok(sess));
+        let mut encoded_session = encode_session(&sess);
+        assert_eq!(decode_session(&encoded_session), Ok(sess));
+        encoded_session[4] = b'3';
+        assert_eq!(decode_session(&encoded_session), Err(CodecError::BadMagic));
+    }
+
+    #[test]
+    fn codec_keeps_every_member_kind_and_rejects_unknown_kind_and_empty_body() {
+        let (mut generation, _) = sample_generation_and_oracle();
+        generation.body.members = [MemberKind::Data, MemberKind::Text, MemberKind::Executable]
+            .map(|kind| ArchiveMember {
+                name: format!("debug/{kind:?}"),
+                digest: d("member"),
+                kind,
+            })
+            .to_vec();
+        let mut encoded = encode_generation(&generation);
+        assert_eq!(decode_generation(&encoded), Ok(generation.clone()));
+
+        let last_kind_offset = encoded.len() - 32 - 1;
+        encoded[last_kind_offset] = 3;
+        assert_eq!(decode_generation(&encoded), Err(CodecError::InvalidEnum(3)));
+
+        generation.body.members.clear();
+        assert_eq!(
+            decode_generation(&encode_generation(&generation)),
+            Err(CodecError::EmptyMembers)
+        );
     }
 
     #[test]
@@ -433,7 +463,7 @@ mod tests {
             );
         }
         assert_eq!(
-            with_byte(MAGIC_VERSION_OFFSET, b'2'),
+            with_byte(MAGIC_VERSION_OFFSET, b'3'),
             Err(CodecError::BadMagic)
         );
     }
@@ -471,16 +501,12 @@ mod tests {
         let warm_front = RssKey {
             unit,
             phase: Phase::Front,
-            warmth: Warmth::Warm {
-                dirty_cgu_bucket: 1,
-            },
+            warmth: Warmth::Warm,
         };
         let link_key = RssKey {
             unit,
             phase: Phase::Link,
-            warmth: Warmth::Warm {
-                dirty_cgu_bucket: 1,
-            },
+            warmth: Warmth::Warm,
         };
 
         pred.record(cold_front, 4_830 << 20);
@@ -501,14 +527,12 @@ mod tests {
         .unit_id();
         let active = vec![Lease {
             unit: unit_a,
-            package_family: "demo".into(),
             phase: Phase::Front,
             bytes: 256 << 20,
             threads: 1,
         }];
         let req = AdmissionRequest {
             unit: unit_b,
-            package_family: "other".into(),
             phase: Phase::Front,
             predicted_bytes: 256 << 20,
             threads: 1,

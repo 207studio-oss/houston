@@ -160,7 +160,6 @@ pub fn snapshot_incremental_session_for_dir(
         .collect();
 
     let session = Session {
-        base: None,
         depgraph,
         qcache,
         products,

@@ -4,9 +4,7 @@ use std::path::Path;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
-use hstn_compat::{
-    CompatHarness, assert_observational_equivalence, count_events, exe_path,
-};
+use hstn_compat::{CompatHarness, assert_observational_equivalence, count_events, exe_path};
 
 fn linked_libraries_text(bin: &Path) -> Option<String> {
     #[cfg(target_os = "macos")]
@@ -81,9 +79,14 @@ fn hstn_rustc_shim_has_no_librustc_driver_linkage_and_locates_sibling_driver() {
     );
     let target = h.root.join("target");
     let res = h.run_cargo_hstn(&proj, &target, &["build"], &[]);
-    assert!(res.success, "shim build failed without stock rustc on PATH: {}", res.stderr);
+    assert!(
+        res.success,
+        "shim build failed without stock rustc on PATH: {}",
+        res.stderr
+    );
     assert_eq!(
-        h.run_exe(&exe_path(&target, "debug", "shim_ok"), &[]).stdout,
+        h.run_exe(&exe_path(&target, "debug", "shim_ok"), &[])
+            .stdout,
         "shim-ok\n"
     );
 }
@@ -115,13 +118,25 @@ fn probe_cache_matches_stock_byte_for_byte_across_repeated_calls() {
 
         let first = h.run_rustc_hstn(&work, probe_args, &[], None);
         assert_observational_equivalence(&stock, &first, &[]);
-        assert_eq!(stock.stdout, first.stdout, "1st probe stdout mismatch for {probe_args:?}");
-        assert_eq!(stock.stderr, first.stderr, "1st probe stderr mismatch for {probe_args:?}");
+        assert_eq!(
+            stock.stdout, first.stdout,
+            "1st probe stdout mismatch for {probe_args:?}"
+        );
+        assert_eq!(
+            stock.stderr, first.stderr,
+            "1st probe stderr mismatch for {probe_args:?}"
+        );
 
         let second = h.run_rustc_hstn(&work, probe_args, &[], None);
         assert_observational_equivalence(&stock, &second, &[]);
-        assert_eq!(stock.stdout, second.stdout, "cached 2nd probe stdout mismatch for {probe_args:?}");
-        assert_eq!(stock.stderr, second.stderr, "cached 2nd probe stderr mismatch for {probe_args:?}");
+        assert_eq!(
+            stock.stdout, second.stdout,
+            "cached 2nd probe stdout mismatch for {probe_args:?}"
+        );
+        assert_eq!(
+            stock.stderr, second.stderr,
+            "cached 2nd probe stderr mismatch for {probe_args:?}"
+        );
     }
 }
 
@@ -207,12 +222,18 @@ fn cross_checkout_transitive_reuse_and_invalidation_stay_sound() {
 
     let ra = h.run_cargo_hstn(&a, &ta, &["build"], &[]);
     assert!(ra.success, "checkout A failed: {}", ra.stderr);
-    assert_eq!(h.run_exe(&exe_path(&ta, "debug", "app"), &[]).stdout, "val=11\n");
+    assert_eq!(
+        h.run_exe(&exe_path(&ta, "debug", "app"), &[]).stdout,
+        "val=11\n"
+    );
 
     h.clear_run_log();
     let rb1 = h.run_cargo_hstn(&b, &tb, &["build"], &[]);
     assert!(rb1.success, "checkout B clean failed: {}", rb1.stderr);
-    assert_eq!(h.run_exe(&exe_path(&tb, "debug", "app"), &[]).stdout, "val=11\n");
+    assert_eq!(
+        h.run_exe(&exe_path(&tb, "debug", "app"), &[]).stdout,
+        "val=11\n"
+    );
     let eb1 = h.read_run_log();
     assert_eq!(
         count_events(&eb1, "leaf").0,
@@ -234,7 +255,11 @@ fn cross_checkout_transitive_reuse_and_invalidation_stay_sound() {
     h.clear_run_log();
 
     let rb2 = h.run_cargo_hstn(&b, &tb, &["build"], &[]);
-    assert!(rb2.success, "checkout B mutated leaf failed: {}", rb2.stderr);
+    assert!(
+        rb2.success,
+        "checkout B mutated leaf failed: {}",
+        rb2.stderr
+    );
     assert_eq!(
         h.run_exe(&exe_path(&tb, "debug", "app"), &[]).stdout,
         "val=304\n"

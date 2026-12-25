@@ -1,10 +1,12 @@
 #![feature(rustc_private)]
 
+extern crate rustc_attr_parsing;
 extern crate rustc_driver;
 extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_structures;
 
 #[path = "../driver.rs"]
 mod driver;

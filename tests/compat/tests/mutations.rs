@@ -19,14 +19,26 @@ fn source_file_mutation_invalidates_replay() {
     let target = h.root.join("target");
 
     assert!(h.run_cargo_hstn(&proj, &target, &["build"], &[]).success);
-    assert_eq!(h.run_exe(&exe_path(&target, "debug", "mut_file"), &[]).stdout, "v1\n");
+    assert_eq!(
+        h.run_exe(&exe_path(&target, "debug", "mut_file"), &[])
+            .stdout,
+        "v1\n"
+    );
 
-    fs::write(proj.join("src/main.rs"), "fn main() { println!(\"v2\"); }\n").unwrap();
+    fs::write(
+        proj.join("src/main.rs"),
+        "fn main() { println!(\"v2\"); }\n",
+    )
+    .unwrap();
     fs::remove_dir_all(&target).unwrap();
     h.clear_run_log();
 
     assert!(h.run_cargo_hstn(&proj, &target, &["build"], &[]).success);
-    assert_eq!(h.run_exe(&exe_path(&target, "debug", "mut_file"), &[]).stdout, "v2\n");
+    assert_eq!(
+        h.run_exe(&exe_path(&target, "debug", "mut_file"), &[])
+            .stdout,
+        "v2\n"
+    );
     let e = h.read_run_log();
     let (hits, misses, _) = count_events(&e, "mut_file");
     assert_eq!((hits, misses), (0, 1), "edited file must miss: {e:?}");
@@ -42,7 +54,10 @@ fn absent_module_file_appearing_invalidates_replay() {
                 "Cargo.toml",
                 "[package]\nname = \"mut_absent\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
             ),
-            ("src/lib.rs", "pub mod foo;\npub fn v() -> u32 { foo::VAL }\n"),
+            (
+                "src/lib.rs",
+                "pub mod foo;\npub fn v() -> u32 { foo::VAL }\n",
+            ),
             ("src/foo/mod.rs", "pub const VAL: u32 = 7;\n"),
         ],
     );
@@ -62,7 +77,11 @@ fn absent_module_file_appearing_invalidates_replay() {
     );
     assert_eq!(extract_error_codes(&r2.stderr), vec!["E0761"]);
     let e = h.read_run_log();
-    assert_eq!(count_events(&e, "mut_absent").0, 0, "must not hit CAS: {e:?}");
+    assert_eq!(
+        count_events(&e, "mut_absent").0,
+        0,
+        "must not hit CAS: {e:?}"
+    );
 }
 
 #[test]
@@ -91,7 +110,11 @@ fn env_unset_vs_empty_vs_value_mutations_invalidate_replay() {
 
     let r1 = h.run_cargo_hstn(&proj, &target, &["build"], &[]);
     assert!(r1.success, "{}", r1.stderr);
-    assert_eq!(h.run_exe(&exe_path(&target, "debug", "mut_env"), &[]).stdout, "UNSET\n");
+    assert_eq!(
+        h.run_exe(&exe_path(&target, "debug", "mut_env"), &[])
+            .stdout,
+        "UNSET\n"
+    );
 
     fs::remove_dir_all(&target).unwrap();
     h.clear_run_log();
@@ -103,7 +126,11 @@ fn env_unset_vs_empty_vs_value_mutations_invalidate_replay() {
     h.clear_run_log();
     let r3 = h.run_cargo_hstn(&proj, &target, &["build"], &[("HSTN_COMPAT_FLAG", "")]);
     assert!(r3.success, "{}", r3.stderr);
-    assert_eq!(h.run_exe(&exe_path(&target, "debug", "mut_env"), &[]).stdout, "EMPTY\n");
+    assert_eq!(
+        h.run_exe(&exe_path(&target, "debug", "mut_env"), &[])
+            .stdout,
+        "EMPTY\n"
+    );
     assert_eq!(
         count_events(&h.read_run_log(), "mut_env").0,
         0,
@@ -114,7 +141,11 @@ fn env_unset_vs_empty_vs_value_mutations_invalidate_replay() {
     h.clear_run_log();
     let r4 = h.run_cargo_hstn(&proj, &target, &["build"], &[("HSTN_COMPAT_FLAG", "v1")]);
     assert!(r4.success, "{}", r4.stderr);
-    assert_eq!(h.run_exe(&exe_path(&target, "debug", "mut_env"), &[]).stdout, "VAL:v1\n");
+    assert_eq!(
+        h.run_exe(&exe_path(&target, "debug", "mut_env"), &[])
+            .stdout,
+        "VAL:v1\n"
+    );
     assert_eq!(
         count_events(&h.read_run_log(), "mut_env").0,
         0,
@@ -156,7 +187,11 @@ fn corrupt_cas_blob_is_detected_by_verify_and_never_replayed() {
     assert!(r1.success, "{}", r1.stderr);
 
     let ok_verify = h.run_hstn_cli(&proj, &["verify"], &[]);
-    assert!(ok_verify.success, "clean store must verify: {}", ok_verify.stderr);
+    assert!(
+        ok_verify.success,
+        "clean store must verify: {}",
+        ok_verify.stderr
+    );
 
     let blobs_dir = h.hstn_home.join("blobs");
     let blob = find_first_blob(&blobs_dir).expect("expected at least one CAS blob");
@@ -175,14 +210,22 @@ fn corrupt_cas_blob_is_detected_by_verify_and_never_replayed() {
     fs::write(&blob, b"corrupted-bytes").unwrap();
 
     let bad_verify = h.run_hstn_cli(&proj, &["verify"], &[]);
-    assert!(!bad_verify.success, "hstn verify must fail on corrupt CAS blob");
+    assert!(
+        !bad_verify.success,
+        "hstn verify must fail on corrupt CAS blob"
+    );
 
     fs::remove_dir_all(&target).unwrap();
     h.clear_run_log();
     let r2 = h.run_cargo_hstn(&proj, &target, &["build"], &[]);
-    assert!(r2.success, "corrupt blob must be safely recompiled: {}", r2.stderr);
+    assert!(
+        r2.success,
+        "corrupt blob must be safely recompiled: {}",
+        r2.stderr
+    );
     assert_eq!(
-        h.run_exe(&exe_path(&target, "debug", "mut_corrupt"), &[]).stdout,
+        h.run_exe(&exe_path(&target, "debug", "mut_corrupt"), &[])
+            .stdout,
         "intact\n"
     );
 }
@@ -210,7 +253,8 @@ fn low_disk_guard_skips_cas_ingest_without_failing_build() {
     );
     assert!(r1.success, "{}", r1.stderr);
     assert_eq!(
-        h.run_exe(&exe_path(&target, "debug", "low_disk_demo"), &[]).stdout,
+        h.run_exe(&exe_path(&target, "debug", "low_disk_demo"), &[])
+            .stdout,
         "disk-safe\n"
     );
     let events = h.read_run_log();
@@ -228,23 +272,13 @@ fn low_disk_guard_skips_cas_ingest_without_failing_build() {
 
     fs::remove_dir_all(&target).unwrap();
     h.clear_run_log();
-    let r2 = h.run_cargo_hstn(
-        &proj,
-        &target,
-        &["build"],
-        &[("HSTN_MIN_FREE_DISK", "0")],
-    );
+    let r2 = h.run_cargo_hstn(&proj, &target, &["build"], &[("HSTN_MIN_FREE_DISK", "0")]);
     assert!(r2.success, "{}", r2.stderr);
     assert_eq!(count_events(&h.read_run_log(), "low_disk_demo"), (0, 1, 0));
 
     fs::remove_dir_all(&target).unwrap();
     h.clear_run_log();
-    let r3 = h.run_cargo_hstn(
-        &proj,
-        &target,
-        &["build"],
-        &[("HSTN_MIN_FREE_DISK", "0")],
-    );
+    let r3 = h.run_cargo_hstn(&proj, &target, &["build"], &[("HSTN_MIN_FREE_DISK", "0")]);
     assert!(r3.success, "{}", r3.stderr);
     assert_eq!(count_events(&h.read_run_log(), "low_disk_demo"), (1, 0, 0));
 }

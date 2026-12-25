@@ -94,7 +94,8 @@ fn build_script_rerun_if_changed_and_env_mutations_invalidate_replay() {
     let r1 = h.run_cargo_hstn(&proj, &target, &["build"], &[]);
     assert!(r1.success, "{}", r1.stderr);
     assert_eq!(
-        h.run_exe(&exe_path(&target, "debug", "bs_share"), &[]).stdout,
+        h.run_exe(&exe_path(&target, "debug", "bs_share"), &[])
+            .stdout,
         "v1:unset\n"
     );
 
@@ -110,7 +111,8 @@ fn build_script_rerun_if_changed_and_env_mutations_invalidate_replay() {
     let r3 = h.run_cargo_hstn(&proj, &target, &["build"], &[]);
     assert!(r3.success, "{}", r3.stderr);
     assert_eq!(
-        h.run_exe(&exe_path(&target, "debug", "bs_share"), &[]).stdout,
+        h.run_exe(&exe_path(&target, "debug", "bs_share"), &[])
+            .stdout,
         "v2:unset\n"
     );
     assert_eq!(
@@ -124,7 +126,8 @@ fn build_script_rerun_if_changed_and_env_mutations_invalidate_replay() {
     let r4 = h.run_cargo_hstn(&proj, &target, &["build"], &[("HSTN_BS_ENV", "env-a")]);
     assert!(r4.success, "{}", r4.stderr);
     assert_eq!(
-        h.run_exe(&exe_path(&target, "debug", "bs_share"), &[]).stdout,
+        h.run_exe(&exe_path(&target, "debug", "bs_share"), &[])
+            .stdout,
         "v2:env-a\n"
     );
     assert_eq!(
@@ -138,7 +141,8 @@ fn build_script_rerun_if_changed_and_env_mutations_invalidate_replay() {
     let r5 = h.run_cargo_hstn(&proj, &target, &["build"], &[("HSTN_BS_ENV", "")]);
     assert!(r5.success, "{}", r5.stderr);
     assert_eq!(
-        h.run_exe(&exe_path(&target, "debug", "bs_share"), &[]).stdout,
+        h.run_exe(&exe_path(&target, "debug", "bs_share"), &[])
+            .stdout,
         "v2:empty\n"
     );
     assert_eq!(
@@ -212,7 +216,8 @@ fn five_concurrent_worktrees_singleflight_build_script_once() {
             barrier.wait();
             let res = h.run_cargo_hstn(&dir, &target, &["build"], &[]);
             assert!(res.success, "concurrent build failed: {}", res.stderr);
-            h.run_exe(&exe_path(&target, "debug", "bs_share"), &[]).stdout
+            h.run_exe(&exe_path(&target, "debug", "bs_share"), &[])
+                .stdout
         }));
     }
 

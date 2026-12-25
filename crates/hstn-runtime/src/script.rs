@@ -7,9 +7,39 @@ use serde_json::{Value, json};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ScriptKey(pub Digest);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchDigest {
+    File(Digest),
+    Dir(Digest),
+    Missing,
+}
+
+const WATCH_DIR_PREFIX: &str = "dir:";
+const WATCH_MISSING: &str = "missing";
+
+impl WatchDigest {
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw == WATCH_MISSING {
+            return Some(Self::Missing);
+        }
+        match raw.strip_prefix(WATCH_DIR_PREFIX) {
+            Some(hex) => canonical_digest(hex).map(Self::Dir),
+            None => canonical_digest(raw).map(Self::File),
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        match self {
+            Self::File(digest) => digest.to_hex(),
+            Self::Dir(digest) => format!("{WATCH_DIR_PREFIX}{}", digest.to_hex()),
+            Self::Missing => WATCH_MISSING.to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptEntry {
-    pub files: Vec<(String, String)>,
+    pub files: Vec<(String, WatchDigest)>,
     pub env: Vec<(String, Option<String>)>,
     pub scan: Option<Digest>,
     pub pinned: Vec<(String, String)>,
@@ -48,7 +78,11 @@ impl ScriptEntry {
             .iter()
             .map(|(name, value)| json!([name, value]))
             .collect();
-        let files = pairs(&self.files);
+        let files: Vec<Value> = self
+            .files
+            .iter()
+            .map(|(path, watch)| json!([path, watch.encode()]))
+            .collect();
         let pinned = pairs(&self.pinned);
         encode_document(&json!({
             "env": env,
@@ -69,7 +103,7 @@ impl ScriptEntry {
         let files = doc["files"]
             .as_array()?
             .iter()
-            .map(|item| Some((text_at(item, 0)?, text_at(item, 1)?)))
+            .map(|item| Some((text_at(item, 0)?, WatchDigest::parse(&text_at(item, 1)?)?)))
             .collect::<Option<_>>()?;
         let env = doc["env"]
             .as_array()?
@@ -170,6 +204,12 @@ fn optional_text(value: &Value) -> Option<Option<String>> {
 
 fn safe_output_rel(rel: &str) -> Option<String> {
     (!rel.is_empty() && RPath::from_utf8(Root::Target, rel).is_ok()).then(|| rel.to_string())
+}
+
+fn canonical_digest(hex: &str) -> Option<Digest> {
+    Digest::from_hex(hex)
+        .ok()
+        .filter(|digest| digest.to_hex() == hex)
 }
 
 fn digest_field(doc: &Value, name: &str) -> Option<Digest> {

@@ -246,6 +246,7 @@ impl RemoteConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteHealth {
     Reachable,
+    Unauthorized,
     Unreachable,
     Cooldown,
 }
@@ -323,11 +324,24 @@ impl RemoteCas {
                     RemoteHealth::Unreachable
                 }
             }
-            RemoteEndpoint::Http { host, port, .. } => {
-                if connect_bounded(host, *port, self.config.connect_timeout, deadline).is_ok() {
-                    RemoteHealth::Reachable
-                } else {
-                    RemoteHealth::Unreachable
+            RemoteEndpoint::Http { host, port, prefix } => {
+                let target = Self::http_target(prefix, "v1/health");
+                let status = connect_bounded(host, *port, self.config.connect_timeout, deadline)
+                    .and_then(|mut stream| {
+                        send_get(
+                            &mut stream,
+                            host,
+                            *port,
+                            &target,
+                            self.config.token.as_ref(),
+                            deadline,
+                        )
+                    })
+                    .map(|head| head.0);
+                match status {
+                    Ok(200) => RemoteHealth::Reachable,
+                    Ok(401) => RemoteHealth::Unauthorized,
+                    _ => RemoteHealth::Unreachable,
                 }
             }
         }
@@ -386,13 +400,12 @@ impl RemoteCas {
             if Digest::hash_bytes(&gen_bytes) != gen_digest {
                 continue;
             }
-            let Ok(mut generation) = decode_generation(&gen_bytes) else {
+            let Ok(generation) = decode_generation(&gen_bytes) else {
                 continue;
             };
             if generation.probe != probe {
                 continue;
             }
-            generation.session = None;
             if validate_inputs(&generation, oracle).is_err() {
                 continue;
             }
@@ -626,21 +639,19 @@ impl RemoteCas {
             return Ok(());
         }
         let deadline = Instant::now() + self.config.overall_timeout;
-        let mut portable = generation.clone();
-        portable.session = None;
         let mut session = self.open_session();
 
-        for blob in portable.required_blobs() {
+        for blob in generation.required_blobs() {
             if let Err(err) = self.push_blob_if_missing(&mut session, store, blob, deadline) {
                 self.mark_cooldown();
                 return Err(err);
             }
         }
 
-        let encoded = encode_generation(&portable);
+        let encoded = encode_generation(generation);
         let object = VerifiedBytes::hash(&encoded);
         let gen_digest = object.digest();
-        let probe_hex = portable.probe.0.to_hex();
+        let probe_hex = generation.probe.0.to_hex();
         let gen_hex = gen_digest.to_hex();
         if let Err(err) = self.put_object_with(
             &mut session,
@@ -736,21 +747,24 @@ impl RemoteCas {
         deadline: Instant,
     ) -> io::Result<()> {
         let rel = format!("v1/{kind}/{key_hex}/index");
-        let _lock = match &self.config.endpoint {
-            RemoteEndpoint::File(base) => Some(FileLock::acquire_exclusive(
-                &base.join("v1").join(kind).join(key_hex).join("index.lock"),
-            )?),
-            RemoteEndpoint::Http { .. } => None,
+        let update = ProbeIndex::from(new_entry);
+        let (_lock, index) = match &self.config.endpoint {
+            RemoteEndpoint::File(base) => {
+                let lock = FileLock::acquire_exclusive(
+                    &base.join("v1").join(kind).join(key_hex).join("index.lock"),
+                )?;
+                let existing = self
+                    .get_object_with(session, &rel, MAX_INDEX_BYTES, deadline)?
+                    .and_then(|bytes| ProbeIndex::parse(&bytes))
+                    .unwrap_or_default();
+                (Some(lock), update.merge(&existing))
+            }
+            RemoteEndpoint::Http { .. } => (None, update),
         };
-        let existing = self
-            .get_object_with(session, &rel, MAX_INDEX_BYTES, deadline)?
-            .and_then(|bytes| ProbeIndex::parse(&bytes))
-            .unwrap_or_default();
-        let updated = ProbeIndex::from(new_entry).merge(&existing).encode();
         self.put_object_with(
             session,
             &rel,
-            &RemoteWrite::Mutable(updated.as_bytes()),
+            &RemoteWrite::Mutable(index.encode().as_bytes()),
             deadline,
         )
     }
@@ -855,7 +869,7 @@ impl RemoteCas {
             RemoteEndpoint::File(base) => {
                 let full = base.join(rel_path);
                 match write {
-                    RemoteWrite::Verified(object) => object.install(&full).map(drop),
+                    RemoteWrite::Verified(object) => object.install_beside(&full).map(drop),
                     RemoteWrite::Mutable(bytes) => write_atomic(&full, bytes),
                 }
             }
@@ -1021,22 +1035,8 @@ impl HttpSession {
         deadline: Instant,
     ) -> io::Result<Option<Vec<u8>>> {
         let mut stream = self.ensure_stream(host, port, connect_timeout, deadline)?;
-        let rem = remaining_timeout(deadline)?;
-        stream.set_write_timeout(Some(rem))?;
-        stream.set_read_timeout(Some(rem))?;
-
-        let mut req = format!(
-            "GET {target} HTTP/1.1\r\nHost: {}\r\nAccept: application/octet-stream\r\nConnection: keep-alive\r\n",
-            format_host_header(host, port)
-        );
-        if let Some(tok) = token {
-            req.push_str(&format!("Authorization: Bearer {}\r\n", tok.as_str()));
-        }
-        req.push_str("\r\n");
-        write_all_bounded(&mut stream, req.as_bytes(), deadline)?;
-
         let (status, content_length, keep_alive, mut body_prefix) =
-            read_http_headers(&mut stream, deadline)?;
+            send_get(&mut stream, host, port, target, token, deadline)?;
         if status == 404 {
             let drain_len = content_length.unwrap_or(0);
             if keep_alive && drain_body(&mut stream, drain_len, &body_prefix, deadline).is_ok() {
@@ -1201,6 +1201,30 @@ impl HttpSession {
             Err(io::Error::other(format!("remote PUT status {status}")))
         }
     }
+}
+
+fn send_get(
+    stream: &mut TcpStream,
+    host: &RemoteHost,
+    port: u16,
+    target: &str,
+    token: Option<&BearerToken>,
+    deadline: Instant,
+) -> io::Result<(u16, Option<usize>, bool, Vec<u8>)> {
+    let rem = remaining_timeout(deadline)?;
+    stream.set_write_timeout(Some(rem))?;
+    stream.set_read_timeout(Some(rem))?;
+
+    let mut req = format!(
+        "GET {target} HTTP/1.1\r\nHost: {}\r\nAccept: application/octet-stream\r\nConnection: keep-alive\r\n",
+        format_host_header(host, port)
+    );
+    if let Some(tok) = token {
+        req.push_str(&format!("Authorization: Bearer {}\r\n", tok.as_str()));
+    }
+    req.push_str("\r\n");
+    write_all_bounded(stream, req.as_bytes(), deadline)?;
+    read_http_headers(stream, deadline)
 }
 
 fn drain_body(

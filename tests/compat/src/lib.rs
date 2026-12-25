@@ -55,12 +55,17 @@ impl OracleBinaries {
 }
 
 fn require_env_bin(var: &str) -> Result<PathBuf, String> {
-    let val = std::env::var_os(var).filter(|v| !v.is_empty()).ok_or_else(|| {
-        format!("{var} must be set to an installed binary path to run live compat tests")
-    })?;
+    let val = std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            format!("{var} must be set to an installed binary path to run live compat tests")
+        })?;
     let path = PathBuf::from(val);
     if !path.is_file() {
-        return Err(format!("{var} does not point to a file: {}", path.display()));
+        return Err(format!(
+            "{var} does not point to a file: {}",
+            path.display()
+        ));
     }
     Ok(path)
 }
@@ -238,10 +243,8 @@ impl CompatHarness {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let bins = OracleBinaries::from_env().expect("live compat binaries required");
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "hstn-compat-{}-{n}-{name}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("hstn-compat-{}-{n}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let hstn_home = root.join("hstn-home");
         let cargo_home = root.join("cargo-home");
@@ -278,6 +281,35 @@ impl CompatHarness {
             fs::write(full, content).unwrap();
         }
         dir
+    }
+
+    pub fn write_owned(&self, name: &str, files: &[(&str, String)]) -> PathBuf {
+        let refs: Vec<(&str, &str)> = files.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        self.write_project(name, &refs)
+    }
+
+    pub fn build_native_archive(&self, dir: &Path, val: i32) {
+        fs::create_dir_all(dir).unwrap();
+        let source = self.root.join("native_fixture.rs");
+        fs::write(
+            &source,
+            format!(
+                "#[unsafe(no_mangle)] pub extern \"C\" fn hstn_native_val() -> i32 {{ {val} }}\n"
+            ),
+        )
+        .unwrap();
+        let out_name = if cfg!(windows) {
+            "mybuf.lib"
+        } else {
+            "libmybuf.a"
+        };
+        let status = Command::new(&self.bins.stock_rustc)
+            .args(["--edition=2024", "--crate-type=staticlib", "-o"])
+            .arg(dir.join(out_name))
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to build native staticlib fixture");
     }
 
     pub fn clear_run_log(&self) {
@@ -412,7 +444,9 @@ impl CompatHarness {
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_PROFILE_DEV_DEBUG")
             .env_remove("HSTN_NO_REUSE")
-            .env_remove("HSTN_VIRTUAL_WS_ROOT");
+            .env_remove("HSTN_VIRTUAL_WS_ROOT")
+            .env_remove("CARGO_PKG_NAME")
+            .env_remove("CARGO_PKG_VERSION");
     }
 }
 
@@ -555,7 +589,8 @@ mod tests {
 
     #[test]
     fn extract_error_codes_parses_rustc_diagnostics() {
-        let stderr = "error[E0308]: mismatched types\n  --> src/lib.rs:1:1\nerror[E0761]: file for module\n";
+        let stderr =
+            "error[E0308]: mismatched types\n  --> src/lib.rs:1:1\nerror[E0761]: file for module\n";
         assert_eq!(extract_error_codes(stderr), vec!["E0308", "E0761"]);
     }
 }

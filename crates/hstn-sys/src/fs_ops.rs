@@ -4,13 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlacementKind {
-    Clonefile,
-    Ficlone,
-    Copy,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileStamp {
     pub dev: u64,
@@ -107,32 +100,31 @@ pub fn write_atomic(dst: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
-pub fn try_clone_new_inode(src: &Path, staged_dst: &Path) -> Option<PlacementKind> {
+pub fn try_clone_new_inode(src: &Path, staged_dst: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         if macos_clonefile(src, staged_dst).is_ok() {
-            return Some(PlacementKind::Clonefile);
+            return true;
         }
         let _ = fs::remove_file(staged_dst);
     }
     #[cfg(target_os = "linux")]
     {
         if linux_ficlone(src, staged_dst).is_ok() {
-            return Some(PlacementKind::Ficlone);
+            return true;
         }
         let _ = fs::remove_file(staged_dst);
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = (src, staged_dst);
-    None
+    false
 }
 
-pub fn clone_or_copy_new_inode(src: &Path, staged_dst: &Path) -> io::Result<PlacementKind> {
-    if let Some(kind) = try_clone_new_inode(src, staged_dst) {
-        return Ok(kind);
+fn clone_or_copy_new_inode(src: &Path, staged_dst: &Path) -> io::Result<()> {
+    if !try_clone_new_inode(src, staged_dst) {
+        fs::copy(src, staged_dst)?;
     }
-    fs::copy(src, staged_dst)?;
-    Ok(PlacementKind::Copy)
+    Ok(())
 }
 
 pub fn available_disk_bytes(path: &Path) -> io::Result<u64> {
@@ -186,18 +178,14 @@ fn existing_dir_ancestor(path: &Path) -> PathBuf {
     }
 }
 
-pub fn install_new_inode_atomic(
-    src: &Path,
-    dst: &Path,
-    executable: bool,
-) -> io::Result<PlacementKind> {
+pub fn install_new_inode_atomic(src: &Path, dst: &Path, executable: bool) -> io::Result<()> {
     let parent = dst
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let staged = unique_staging_path(parent);
-    let kind = clone_or_copy_new_inode(src, &staged).inspect_err(|_| {
+    clone_or_copy_new_inode(src, &staged).inspect_err(|_| {
         let _ = fs::remove_file(&staged);
     })?;
     if let Err(err) = set_staged_permissions(&staged, executable) {
@@ -206,8 +194,7 @@ pub fn install_new_inode_atomic(
     }
     replace_atomic(&staged, dst).inspect_err(|_| {
         let _ = fs::remove_file(&staged);
-    })?;
-    Ok(kind)
+    })
 }
 
 pub fn install_executable_alias(target: &Path, alias: &Path) -> io::Result<()> {

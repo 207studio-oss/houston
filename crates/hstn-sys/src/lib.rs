@@ -5,10 +5,10 @@ pub mod platform;
 pub mod process;
 
 pub use fs_ops::{
-    FileStamp, PlacementKind, available_disk_bytes, clone_or_copy_new_inode, file_stamp,
-    install_executable_alias, install_new_inode_atomic, is_executable_file, os_bytes_to_path,
-    path_to_os_bytes, remove_read_only_file, set_owner_writable, set_read_only, stamp_is_racy,
-    try_clone_new_inode, unique_staging_path, walk_regular_files, write_atomic,
+    FileStamp, available_disk_bytes, file_stamp, install_executable_alias,
+    install_new_inode_atomic, is_executable_file, os_bytes_to_path, path_to_os_bytes,
+    remove_read_only_file, set_owner_writable, set_read_only, stamp_is_racy, try_clone_new_inode,
+    unique_staging_path, walk_regular_files, write_atomic,
 };
 pub use lock::FileLock;
 pub use memory::{
@@ -71,6 +71,35 @@ mod tests {
             let ino2 = fs::metadata(&dst).unwrap().ino();
             assert_ne!(ino1, ino2);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_clone_reports_success_only_for_a_new_inode_with_the_source_content() {
+        let dir = temp_dir("try-clone");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::write(&src, b"clone-payload").unwrap();
+
+        if try_clone_new_inode(&src, &dst) {
+            assert_eq!(fs::read(&dst).unwrap(), b"clone-payload");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_ne!(
+                    fs::metadata(&src).unwrap().ino(),
+                    fs::metadata(&dst).unwrap().ino()
+                );
+            }
+        } else {
+            assert!(!dst.exists());
+        }
+        assert!(!try_clone_new_inode(
+            &dir.join("missing"),
+            &dir.join("none")
+        ));
+        assert!(!dir.join("none").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

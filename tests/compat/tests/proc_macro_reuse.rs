@@ -138,6 +138,14 @@ fn proc_macro_mutation_invalidates_downstream_lib_and_app() {
     );
 
     let e2 = h.read_run_log();
-    assert_eq!(count_events(&e2, "pm_macro").0, 0, "edited proc-macro must miss: {e2:?}");
-    assert_eq!(count_events(&e2, "pm_lib").0, 0, "downstream crate must miss after proc-macro edit: {e2:?}");
+    assert_eq!(
+        count_events(&e2, "pm_macro").0,
+        0,
+        "edited proc-macro must miss: {e2:?}"
+    );
+    assert_eq!(
+        count_events(&e2, "pm_lib").0,
+        0,
+        "downstream crate must miss after proc-macro edit: {e2:?}"
+    );
 }

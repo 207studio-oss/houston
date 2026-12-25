@@ -1,8 +1,6 @@
 use std::fs;
 
-use hstn_compat::{
-    CompatHarness, count_committed_incremental_sessions, count_fork_hits, exe_path,
-};
+use hstn_compat::{CompatHarness, count_committed_incremental_sessions, count_fork_hits, exe_path};
 
 fn multi_mod_files(m4_value: u64) -> Vec<(&'static str, String)> {
     vec![
@@ -48,7 +46,8 @@ fn cross_worktree_edit_hydrates_forked_session_matches_stock_and_prunes_old_sess
     let ra = h.run_cargo_hstn(&a, &target_a, &["build"], &envs);
     assert!(ra.success, "checkout A failed: {}", ra.stderr);
     assert_eq!(
-        h.run_exe(&exe_path(&target_a, "debug", "fork_demo"), &[]).stdout,
+        h.run_exe(&exe_path(&target_a, "debug", "fork_demo"), &[])
+            .stdout,
         "total=640\n"
     );
 
@@ -59,11 +58,14 @@ fn cross_worktree_edit_hydrates_forked_session_matches_stock_and_prunes_old_sess
     assert!(rstock.success, "stock B failed: {}", rstock.stderr);
 
     assert_eq!(
-        h.run_exe(&exe_path(&target_b, "debug", "fork_demo"), &[]).stdout,
-        h.run_exe(&exe_path(&target_stock, "debug", "fork_demo"), &[]).stdout
+        h.run_exe(&exe_path(&target_b, "debug", "fork_demo"), &[])
+            .stdout,
+        h.run_exe(&exe_path(&target_stock, "debug", "fork_demo"), &[])
+            .stdout
     );
     assert_eq!(
-        h.run_exe(&exe_path(&target_b, "debug", "fork_demo"), &[]).stdout,
+        h.run_exe(&exe_path(&target_b, "debug", "fork_demo"), &[])
+            .stdout,
         "total=642\n"
     );
 
@@ -92,7 +94,11 @@ fn repeated_incremental_edits_keep_at_most_one_committed_session_per_crate_dir()
     ];
 
     for val in [1u64, 2, 3, 4] {
-        fs::write(proj.join("src/m4.rs"), format!("pub fn v() -> u64 {{ {val} }}\n")).unwrap();
+        fs::write(
+            proj.join("src/m4.rs"),
+            format!("pub fn v() -> u64 {{ {val} }}\n"),
+        )
+        .unwrap();
         let res = h.run_cargo_hstn(&proj, &target, &["build", "--lib"], &envs);
         assert!(res.success, "edit {val} failed: {}", res.stderr);
     }
