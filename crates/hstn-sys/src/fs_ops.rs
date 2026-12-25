@@ -18,26 +18,45 @@ pub struct FileStamp {
     pub size: u64,
     pub mtime_ns: u128,
     pub ctime_ns: u128,
-    pub coarse_time: bool,
+    pub cacheable: bool,
+}
+
+const NANOS_PER_SEC: u128 = 1_000_000_000;
+
+pub fn stamp_is_racy(mtime_ns: u128, ctime_ns: u128, now_ns: u128) -> bool {
+    mtime_ns.max(ctime_ns).saturating_add(NANOS_PER_SEC) > now_ns
+}
+
+fn stamp_is_cacheable(ino: u64, mtime_ns: u128, ctime_ns: u128, now_ns: u128) -> bool {
+    let sub_second =
+        !mtime_ns.is_multiple_of(NANOS_PER_SEC) || !ctime_ns.is_multiple_of(NANOS_PER_SEC);
+    sub_second && ctime_ns != 0 && ino != 0 && !stamp_is_racy(mtime_ns, ctime_ns, now_ns)
+}
+
+fn unix_now_ns() -> u128 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
 }
 
 pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let now_ns = unix_now_ns();
         let meta = fs::metadata(path)?;
-        let mtime_ns = (meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128).max(0)
-            as u128;
-        let ctime_ns = (meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128).max(0)
-            as u128;
-        let coarse_time = meta.mtime_nsec() == 0 && meta.ctime_nsec() == 0;
+        let mtime_ns =
+            (meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128).max(0) as u128;
+        let ctime_ns =
+            (meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128).max(0) as u128;
         Ok(FileStamp {
             dev: meta.dev(),
             ino: meta.ino(),
             size: meta.size(),
             mtime_ns,
             ctime_ns,
-            coarse_time,
+            cacheable: stamp_is_cacheable(meta.ino(), mtime_ns, ctime_ns, now_ns),
         })
     }
     #[cfg(windows)]
@@ -46,6 +65,7 @@ pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let now_ns = unix_now_ns();
         let meta = fs::metadata(path)?;
         let mtime_ns = meta
             .modified()
@@ -59,23 +79,23 @@ pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
             size: meta.len(),
             mtime_ns,
             ctime_ns: 0,
-            coarse_time: true,
+            cacheable: stamp_is_cacheable(0, mtime_ns, 0, now_ns),
         })
     }
 }
 
 pub fn unique_staging_path(dir: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nanos = unix_now_ns();
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     dir.join(format!(".hstn-stage-{}-{seq}-{nanos}", std::process::id()))
 }
 
 pub fn write_atomic(dst: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let staged = unique_staging_path(parent);
     if let Err(err) = fs::write(&staged, bytes) {
@@ -87,28 +107,28 @@ pub fn write_atomic(dst: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
-pub fn try_clone_new_inode(src: &Path, staged_dst: &Path) -> io::Result<Option<PlacementKind>> {
+pub fn try_clone_new_inode(src: &Path, staged_dst: &Path) -> Option<PlacementKind> {
     #[cfg(target_os = "macos")]
     {
         if macos_clonefile(src, staged_dst).is_ok() {
-            return Ok(Some(PlacementKind::Clonefile));
+            return Some(PlacementKind::Clonefile);
         }
         let _ = fs::remove_file(staged_dst);
     }
     #[cfg(target_os = "linux")]
     {
         if linux_ficlone(src, staged_dst).is_ok() {
-            return Ok(Some(PlacementKind::Ficlone));
+            return Some(PlacementKind::Ficlone);
         }
         let _ = fs::remove_file(staged_dst);
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = (src, staged_dst);
-    Ok(None)
+    None
 }
 
 pub fn clone_or_copy_new_inode(src: &Path, staged_dst: &Path) -> io::Result<PlacementKind> {
-    if let Some(kind) = try_clone_new_inode(src, staged_dst)? {
+    if let Some(kind) = try_clone_new_inode(src, staged_dst) {
         return Ok(kind);
     }
     fs::copy(src, staged_dst)?;
@@ -171,7 +191,10 @@ pub fn install_new_inode_atomic(
     dst: &Path,
     executable: bool,
 ) -> io::Result<PlacementKind> {
-    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let staged = unique_staging_path(parent);
     let kind = clone_or_copy_new_inode(src, &staged).inspect_err(|_| {
@@ -185,6 +208,77 @@ pub fn install_new_inode_atomic(
         let _ = fs::remove_file(&staged);
     })?;
     Ok(kind)
+}
+
+pub fn install_executable_alias(target: &Path, alias: &Path) -> io::Result<()> {
+    if !target.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("alias target is not absolute: {}", target.display()),
+        ));
+    }
+    let parent = alias
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staged = unique_staging_path(parent);
+    stage_executable_alias(target, &staged)
+        .and_then(|()| replace_atomic(&staged, alias))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&staged);
+        })
+}
+
+fn stage_executable_alias(target: &Path, staged: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, staged)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::hard_link(target, staged).or_else(|_| fs::copy(target, staged).map(drop))
+    }
+}
+
+pub fn walk_regular_files(
+    root: &Path,
+    skip_dir: &dyn Fn(&Path) -> bool,
+) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    collect_regular_files(root, skip_dir, &mut files)?;
+    Ok(files)
+}
+
+fn collect_regular_files(
+    dir: &Path,
+    skip_dir: &dyn Fn(&Path) -> bool,
+    files: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if !skip_dir(&path) {
+                collect_regular_files(&path, skip_dir, files)?;
+            }
+        } else if kind.is_file() {
+            files.push(path);
+        } else {
+            let class = if kind.is_symlink() {
+                "symlink"
+            } else {
+                "special file"
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{class} in walked tree: {}", path.display()),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn set_read_only(path: &Path) -> io::Result<()> {
@@ -249,7 +343,7 @@ pub fn path_to_os_bytes(path: &Path) -> Vec<u8> {
     }
     #[cfg(not(unix))]
     {
-        path.as_os_str().to_string_lossy().as_bytes().to_vec()
+        path.as_os_str().as_encoded_bytes().to_vec()
     }
 }
 
@@ -283,14 +377,7 @@ fn set_staged_permissions(path: &Path, executable: bool) -> io::Result<()> {
 }
 
 fn replace_atomic(staged: &Path, dst: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        windows_replace_file(staged, dst)
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(staged, dst)
-    }
+    fs::rename(staged, dst)
 }
 
 #[cfg(target_os = "macos")]
@@ -315,10 +402,7 @@ fn linux_ficlone(src: &Path, dst: &Path) -> io::Result<()> {
 
     const FICLONE: libc::c_ulong = 0x4004_9409;
     let src_file = File::open(src)?;
-    let dst_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst)?;
+    let dst_file = OpenOptions::new().write(true).create_new(true).open(dst)?;
     let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
     if rc == 0 {
         return Ok(());
@@ -329,11 +413,11 @@ fn linux_ficlone(src: &Path, dst: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn windows_file_stamp(path: &Path) -> io::Result<FileStamp> {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
 
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SHARE_ALL: u32 = 0x0000_0007;
-    const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_BASIC_INFO_CLASS: i32 = 0;
     const DRIVE_FIXED: u32 = 3;
@@ -373,19 +457,8 @@ fn windows_file_stamp(path: &Path) -> io::Result<FileStamp> {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn CreateFileW(
-            name: *const u16,
-            desired_access: u32,
-            share_mode: u32,
-            security_attributes: *mut c_void,
-            creation_disposition: u32,
-            flags_and_attributes: u32,
-            template_file: *mut c_void,
-        ) -> *mut c_void;
-        fn GetFileInformationByHandle(
-            file: *mut c_void,
-            info: *mut ByHandleFileInformation,
-        ) -> i32;
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
+        -> i32;
         fn GetFileInformationByHandleEx(
             file: *mut c_void,
             class: i32,
@@ -409,37 +482,15 @@ fn windows_file_stamp(path: &Path) -> io::Result<FileStamp> {
             flags: u32,
         ) -> u32;
         fn GetDriveTypeW(root_path: *const u16) -> u32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
-    struct HandleGuard(*mut c_void);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    if wide[..wide.len() - 1].contains(&0) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
-    }
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_ALL,
-            std::ptr::null_mut(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle.is_null() || handle == (-1isize as *mut c_void) {
-        return Err(io::Error::last_os_error());
-    }
-    let _guard = HandleGuard(handle);
+    let now_ns = unix_now_ns();
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let handle = file.as_raw_handle();
 
     let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
@@ -491,7 +542,10 @@ fn windows_file_stamp(path: &Path) -> io::Result<FileStamp> {
         )
     } != 0
         && {
-            let len = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+            let len = fs_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(fs_name.len());
             String::from_utf16_lossy(&fs_name[..len]).eq_ignore_ascii_case("NTFS")
         };
 
@@ -500,12 +554,7 @@ fn windows_file_stamp(path: &Path) -> io::Result<FileStamp> {
         if (6..32_768).contains(&needed) {
             let mut final_buf = vec![0u16; needed as usize + 1];
             let n = unsafe {
-                GetFinalPathNameByHandleW(
-                    handle,
-                    final_buf.as_mut_ptr(),
-                    final_buf.len() as u32,
-                    0,
-                )
+                GetFinalPathNameByHandleW(handle, final_buf.as_mut_ptr(), final_buf.len() as u32, 0)
             } as usize;
             if n >= 6
                 && final_buf[0..4] == [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]
@@ -521,12 +570,10 @@ fn windows_file_stamp(path: &Path) -> io::Result<FileStamp> {
         }
     };
 
-    let coarse_time = !is_ntfs
-        || !is_fixed_drive
-        || dev == 0
-        || ino == 0
-        || ctime_ns == 0
-        || (mtime_ns % 1_000_000_000 == 0 && ctime_ns % 1_000_000_000 == 0);
+    let cacheable = is_ntfs
+        && is_fixed_drive
+        && dev != 0
+        && stamp_is_cacheable(ino, mtime_ns, ctime_ns, now_ns);
 
     Ok(FileStamp {
         dev,
@@ -534,7 +581,7 @@ fn windows_file_stamp(path: &Path) -> io::Result<FileStamp> {
         size,
         mtime_ns,
         ctime_ns,
-        coarse_time,
+        cacheable,
     })
 }
 
@@ -552,7 +599,7 @@ fn windows_available_disk_bytes(path: &Path) -> io::Result<u64> {
         ) -> i32;
     }
 
-    let dir = existing_dir_ancestor(path);
+    let dir = fs::canonicalize(existing_dir_ancestor(path))?.join("");
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     if wide[..wide.len() - 1].contains(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
@@ -560,32 +607,10 @@ fn windows_available_disk_bytes(path: &Path) -> io::Result<u64> {
     let mut free_avail: u64 = 0;
     let mut total: u64 = 0;
     let mut total_free: u64 = 0;
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free_avail,
-            &mut total,
-            &mut total_free,
-        )
-    };
+    let ok =
+        unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(free_avail)
-}
-
-#[cfg(windows)]
-fn windows_replace_file(staged: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    unsafe extern "system" {
-        fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
-    }
-    let s: Vec<u16> = staged.as_os_str().encode_wide().chain(Some(0)).collect();
-    let d: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-    if unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), MOVEFILE_REPLACE_EXISTING) } != 0 {
-        return Ok(());
-    }
-    Err(io::Error::last_os_error())
 }

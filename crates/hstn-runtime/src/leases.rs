@@ -17,7 +17,7 @@ const LEASE_MAGIC: &[u8; 4] = b"HLSE";
 const LEASE_VERSION: u8 = 1;
 const RSS_MAGIC: &[u8; 4] = b"HRSS";
 const RSS_VERSION: u32 = 1;
-const RSS_RECORD_LEN: usize = 16;
+const RSS_RECORD_LEN: usize = 51;
 
 pub struct LeaseGuard {
     lock: Option<FileLock>,
@@ -72,7 +72,7 @@ impl LeaseTable {
             if !name.starts_with("active-") || !name.ends_with(".lease") {
                 continue;
             }
-            if !FileLock::is_held_by_other(&path) {
+            if !FileLock::is_held_by_other(&path).unwrap_or(true) {
                 let _ = fs::remove_file(&path);
                 continue;
             }
@@ -113,27 +113,6 @@ impl LeaseTable {
             }
             AdmissionDecision::Wait(_) => Ok(Err(decision)),
         }
-    }
-
-    pub fn admit_blocking(
-        &self,
-        req: &AdmissionRequest,
-        budget_fn: impl Fn() -> io::Result<Budget>,
-        poll_interval: Duration,
-    ) -> io::Result<(LeaseGuard, AdmissionDecision, Duration)> {
-        self.admit_blocking_with_timeout(req, budget_fn, poll_interval, None)
-    }
-
-    pub fn admit_blocking_with_timeout(
-        &self,
-        req: &AdmissionRequest,
-        budget_fn: impl Fn() -> io::Result<Budget>,
-        poll_interval: Duration,
-        timeout: Option<Duration>,
-    ) -> io::Result<(LeaseGuard, AdmissionDecision, Duration)> {
-        let (guard, decision, _, elapsed) =
-            self.admit_adaptive(req, budget_fn, poll_interval, timeout)?;
-        Ok((guard, decision, elapsed))
     }
 
     pub fn admit_adaptive(
@@ -232,7 +211,8 @@ pub fn live_host_budget() -> io::Result<Budget> {
         available_bytes: snap.available_bytes,
         headroom_bytes: DEFAULT_HEADROOM_BYTES.min(snap.total_bytes / 4),
         swap_used_bytes: snap.swap_used_bytes,
-        swap_ceiling_bytes: (snap.total_bytes.saturating_mul(3) / 4).max(DEFAULT_SWAP_CEILING_BYTES),
+        swap_ceiling_bytes: (snap.total_bytes.saturating_mul(3) / 4)
+            .max(DEFAULT_SWAP_CEILING_BYTES),
         pressure: snap.pressure,
         cpu_slots,
     })
@@ -255,34 +235,10 @@ impl RssStore {
         let path = self.record_path(key);
         fs::read(&path)
             .ok()
-            .and_then(|b| decode_rss_record_with_key(&b))
+            .and_then(|b| decode_rss_record(&b))
             .filter(|&(decoded_key, v)| decoded_key == key && v > 0)
             .map(|(_, v)| v)
             .unwrap_or(default_bytes)
-    }
-
-    pub fn load(&self) -> RssPredictor {
-        let mut pred = RssPredictor::default();
-        let Ok(buckets) = fs::read_dir(&self.dir) else {
-            return pred;
-        };
-        for bucket in buckets.filter_map(Result::ok) {
-            let Ok(entries) = fs::read_dir(bucket.path()) else {
-                continue;
-            };
-            for entry in entries.filter_map(Result::ok) {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) != Some("rss") {
-                    continue;
-                }
-                if let Ok(bytes) = fs::read(&p)
-                    && let Some((key, val)) = decode_rss_record_with_key(&bytes)
-                {
-                    pred.record(key, val);
-                }
-            }
-        }
-        pred
     }
 
     pub fn record(&self, key: RssKey, observed_bytes: u64) -> io::Result<u64> {
@@ -294,7 +250,7 @@ impl RssStore {
         let _lock = FileLock::acquire_exclusive(&lock_path)?;
         let prev_val = fs::read(&path)
             .ok()
-            .and_then(|b| decode_rss_record_with_key(&b))
+            .and_then(|b| decode_rss_record(&b))
             .filter(|&(decoded_key, v)| decoded_key == key && v > 0)
             .map(|(_, v)| v);
         let mut pred = RssPredictor::default();
@@ -375,12 +331,7 @@ fn decode_lease_bin(bytes: &[u8]) -> Option<Lease> {
         return None;
     }
     let unit_bytes: [u8; 32] = bytes[5..37].try_into().ok()?;
-    let phase = match bytes[37] {
-        0 => Phase::Front,
-        1 => Phase::Back,
-        2 => Phase::Link,
-        _ => return None,
-    };
+    let phase = decode_phase(bytes[37])?;
     let mem_bytes = u64::from_le_bytes(bytes[38..46].try_into().ok()?);
     let threads = u32::from_le_bytes(bytes[46..50].try_into().ok()?).max(1) as usize;
     let fam_len = u32::from_le_bytes(bytes[50..54].try_into().ok()?) as usize;
@@ -397,8 +348,16 @@ fn decode_lease_bin(bytes: &[u8]) -> Option<Lease> {
     })
 }
 
-fn encode_rss_record(key: RssKey, bytes: u64) -> [u8; RSS_RECORD_LEN + 35] {
-    let mut buf = [0u8; RSS_RECORD_LEN + 35];
+fn decode_phase(tag: u8) -> Option<Phase> {
+    match tag {
+        0 => Some(Phase::Front),
+        2 => Some(Phase::Link),
+        _ => None,
+    }
+}
+
+fn encode_rss_record(key: RssKey, bytes: u64) -> [u8; RSS_RECORD_LEN] {
+    let mut buf = [0u8; RSS_RECORD_LEN];
     buf[0..4].copy_from_slice(RSS_MAGIC);
     buf[4..8].copy_from_slice(&RSS_VERSION.to_le_bytes());
     buf[8..16].copy_from_slice(&bytes.to_le_bytes());
@@ -417,29 +376,16 @@ fn encode_rss_record(key: RssKey, bytes: u64) -> [u8; RSS_RECORD_LEN + 35] {
     buf
 }
 
-fn decode_rss_record(bytes: &[u8]) -> Option<u64> {
-    if bytes.len() < RSS_RECORD_LEN || &bytes[0..4] != RSS_MAGIC {
+fn decode_rss_record(bytes: &[u8]) -> Option<(RssKey, u64)> {
+    if bytes.len() != RSS_RECORD_LEN || &bytes[0..4] != RSS_MAGIC {
         return None;
     }
-    let ver = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    if ver != RSS_VERSION {
+    if u32::from_le_bytes(bytes[4..8].try_into().ok()?) != RSS_VERSION {
         return None;
     }
-    Some(u64::from_le_bytes(bytes[8..16].try_into().ok()?))
-}
-
-fn decode_rss_record_with_key(bytes: &[u8]) -> Option<(RssKey, u64)> {
-    let val = decode_rss_record(bytes)?;
-    if bytes.len() != RSS_RECORD_LEN + 35 {
-        return None;
-    }
+    let val = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
     let unit_bytes: [u8; 32] = bytes[16..48].try_into().ok()?;
-    let phase = match bytes[48] {
-        0 => Phase::Front,
-        1 => Phase::Back,
-        2 => Phase::Link,
-        _ => return None,
-    };
+    let phase = decode_phase(bytes[48])?;
     let warmth = match bytes[49] {
         0 => Warmth::Cold,
         1 => Warmth::Warm {

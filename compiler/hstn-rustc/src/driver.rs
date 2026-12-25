@@ -100,11 +100,7 @@ impl Callbacks for TracingCallbacks {
             let outputs = tcx.output_filenames(());
             for key in outputs.outputs.keys() {
                 let p = outputs.path(*key).as_path().to_path_buf();
-                let abs = if p.is_absolute() {
-                    p
-                } else {
-                    self.cwd.join(p)
-                };
+                let abs = if p.is_absolute() { p } else { self.cwd.join(p) };
                 guard.outputs.insert(abs);
             }
         }
@@ -131,17 +127,9 @@ pub fn run_traced_in_process(args: &[String], trace_file: &Path) -> ExitCode {
         .is_ok();
     if ok && let Ok(guard) = state.lock() {
         let trace = CompileTrace {
-            files: guard
-                .files
-                .iter()
-                .map(|(p, d)| (p.clone(), *d))
-                .collect(),
+            files: guard.files.iter().map(|(p, d)| (p.clone(), *d)).collect(),
             absents: guard.absents.iter().cloned().collect(),
-            envs: guard
-                .envs
-                .iter()
-                .map(|(k, v)| (k.clone(), *v))
-                .collect(),
+            envs: guard.envs.iter().map(|(k, v)| (k.clone(), *v)).collect(),
             outputs: guard.outputs.iter().cloned().collect(),
         };
         if let Ok(encoded) = encode_trace(&trace) {

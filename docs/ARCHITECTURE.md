@@ -7,7 +7,7 @@ Houston is a zero-fallback Rust compiler driver, singleflight build runtime, and
 ## Design Invariants
 
 1. **Zero-Fallback Single Driver**: Every invocation terminates in either a cryptographically validated CAS replay or one execution of the pinned `hstn-rustc-driver`. Houston never silently retries with altered flags and never escapes to stock `rustc` on `PATH`.
-2. **Evidence-Based Reuse**: Reuse is never guessed from timestamps or path heuristics alone. Every cached compilation carries an explicit `Read` trace (`File`, `Absent`, `Env`, `Tree`, `RootValue`, `Spans`) recorded inside the compiler's `FileLoader` and environment hooks. Only `hstn_core::validate()` can construct a `ValidatedGeneration`.
+2. **Evidence-Based Reuse**: Reuse is never guessed from timestamps or path heuristics alone. Every cached compilation carries an explicit `Read` trace (`File`, `Absent`, `Env`, `RootValue`) recorded inside the compiler's `FileLoader` and environment hooks. Only `hstn_core::validate()` can construct a `ValidatedGeneration`.
 3. **Strict Crate & OS PAL Separation**:
    - `crates/hstn-core`: pure domain types, keying, admission math, validation, and binary codec — zero filesystem or OS imports.
    - `crates/hstn-sys`: the sole crate allowed to contain `#[cfg(target_os)]`, `#[cfg(unix)]`, or `#[cfg(windows)]` code.
@@ -56,7 +56,7 @@ For custom build scripts (`build-script-build`), `hstn-rustc` wraps the compiled
 - Tokenizes `OUT_DIR`, `CARGO_MANIFEST_DIR`, and `TARGET` paths; if baked paths remain inside generated artifacts that cannot be safely rewritten, the entry is conservatively scoped or bypassed.
 - Stores verified portable script outputs in both local CAS and Warp Remote CAS (`/v1/scripts/<key>/...`) with strict path-traversal rejection on replay.
 
-### 6. Storage Layout & LRU Garbage Collection (`CasStore`)
+### 6. Storage Layout & Least-Recently-Used Garbage Collection (`CasStore`)
 
 Local CAS defaults to `~/.cache/hstn` (override with `HSTN_HOME`):
 
@@ -67,10 +67,10 @@ Local CAS defaults to `~/.cache/hstn` (override with `HSTN_HOME`):
 ├── probes/         # ProbeId -> recent generation digest index
 ├── buildscripts/   # Portable build.rs execution manifests
 ├── sessions/       # Forkable incremental session snapshots + fork index
-├── views/          # Saved view roots (explicitly pinned against GC)
-├── digest_cache/   # Sharded 88-byte FileStamp -> BLAKE3 digest cache
+├── stamps/         # Sharded 88-byte FileStamp -> BLAKE3 digest cache
+├── shims/          # Immutable rustc-named aliases keyed by hstn-rustc path + content (cargo clippy)
 ├── rss/            # Sharded 51-byte per-crate maxrss telemetry
 └── leases/         # Cross-process CPU/RAM leases & singleflight coordination locks
 ```
 
-`hstn gc --cap <SIZE>` acquires an exclusive GC lease, reserves permanent pinning strictly for active roots and saved views, and reference-counts + LRU-evicts `sessions`, `buildscripts`, and `generations` (and unreferenced `blobs`) down to 80% of cap.
+`hstn gc --cap <SIZE>` acquires an exclusive GC lease, removes unreferenced `blobs`, then reference-counts and evicts `sessions`, `buildscripts`, and `generations` least-recently-used first down to 80% of cap. Recency is the time of the last validated hit (every validated replay marks its entry used), not the publish time, and nothing is pinned.

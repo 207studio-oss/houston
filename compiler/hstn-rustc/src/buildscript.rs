@@ -4,19 +4,24 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 use hstn_core::{CanonicalHasher, Digest};
-use hstn_runtime::{CasStore, DigestCache, RemoteCas, hash_file_streaming, hash_tree};
+use hstn_runtime::{
+    CasStore, DigestCache, RemoteCas, ScriptEntry, ScriptKey, ScriptOutput, ScriptResult,
+    hash_file_streaming, hash_tree,
+};
 use hstn_sys::{
     FileLock, host_profile, install_new_inode_atomic, is_executable_file, path_to_os_bytes,
-    unique_staging_path, write_atomic,
+    unique_staging_path, walk_regular_files,
 };
-use serde_json::{Value, json};
+
+use crate::{EXIT_FAILURE, EXIT_SUCCESS, child_exit_code};
 
 const KEY_VERSION: &str = "hstn.buildscript.v2";
 const REAL_TAG: &str = ".hstn-real";
+const EXIT_NOT_EXECUTED: i32 = 127;
 
 const KEYED_ENV: &[&str] = &[
     "TARGET",
@@ -182,29 +187,8 @@ fn is_vcs_or_target(dir: &Path) -> bool {
     dir.file_name().is_some_and(|n| n == ".git") || dir.join("CACHEDIR.TAG").is_file()
 }
 
-fn walk_files(dir: &Path, skip_vcs_and_targets: bool, out: &mut Vec<PathBuf>) -> io::Result<()> {
-    let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(Result::ok).collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let kind = entry.file_type()?;
-        let path = entry.path();
-        if kind.is_dir() {
-            if skip_vcs_and_targets && is_vcs_or_target(&path) {
-                continue;
-            }
-            walk_files(&path, skip_vcs_and_targets, out)?;
-        } else if kind.is_symlink() {
-            return Err(io::Error::other("symlink in hashed tree"));
-        } else {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
 fn hash_pkg_tree(root: &Path) -> io::Result<Digest> {
-    let mut files = Vec::new();
-    walk_files(root, true, &mut files)?;
+    let files = walk_regular_files(root, &is_vcs_or_target)?;
     let mut h = CanonicalHasher::new("hstn.bs_tree.v1");
     h.u64(files.len() as u64);
     for f in files {
@@ -326,11 +310,7 @@ impl RootMap {
     fn resolve(&self, raw: &str) -> PathBuf {
         let restored = self.restore(raw);
         let p = PathBuf::from(&restored);
-        if p.is_absolute() {
-            p
-        } else {
-            self.pkg.join(p)
-        }
+        if p.is_absolute() { p } else { self.pkg.join(p) }
     }
 
     fn root_for(&self, tok: &str) -> Option<&str> {
@@ -383,7 +363,7 @@ impl BuildScriptRun {
         })
     }
 
-    fn key(&self, bundle: Digest, digest_cache: &DigestCache) -> io::Result<String> {
+    fn key(&self, bundle: Digest, digest_cache: &DigestCache) -> io::Result<ScriptKey> {
         let mut h = CanonicalHasher::new(KEY_VERSION);
         h.digest(&bundle);
         let real_digest = digest_cache.hash_file(&self.real)?;
@@ -421,125 +401,63 @@ impl BuildScriptRun {
             }
             h.str(&self.roots.normalize(&v));
         }
-        Ok(h.finalize().to_hex())
+        Ok(ScriptKey(h.finalize()))
     }
 
-    fn scan(&self) -> io::Result<Value> {
+    fn scan(&self) -> io::Result<Option<Digest>> {
         if self.path_package {
-            Ok(Value::String(hash_pkg_tree(&self.manifest)?.to_hex()))
+            hash_pkg_tree(&self.manifest).map(Some)
         } else {
-            Ok(Value::Null)
+            Ok(None)
         }
     }
 
-    fn matches(&self, entry: &Value) -> bool {
-        let env_ok = entry["env"].as_array().is_some_and(|vars| {
-            vars.iter().all(|v| {
-                let name = v[0].as_str().unwrap_or_default();
-                match (std::env::var(name), &v[1]) {
-                    (Ok(cur), Value::String(want)) => self.roots.normalize(&cur) == *want,
-                    (Err(std::env::VarError::NotPresent), Value::Null) => true,
-                    _ => false,
-                }
+    fn matches(&self, entry: &ScriptEntry) -> bool {
+        entry
+            .env
+            .iter()
+            .all(|(name, want)| match (std::env::var(name), want) {
+                (Ok(cur), Some(want)) => self.roots.normalize(&cur) == *want,
+                (Err(std::env::VarError::NotPresent), None) => true,
+                _ => false,
             })
-        });
-        if !env_ok {
-            return false;
-        }
-        let pinned_ok = entry["pinned"].as_array().is_some_and(|pins| {
-            pins.iter().all(|pin| {
-                let tok = pin[0].as_str().unwrap_or_default();
-                let want = pin[1].as_str();
-                self.roots.root_for(tok) == want
+            && entry
+                .pinned
+                .iter()
+                .all(|(tok, want)| self.roots.root_for(tok) == Some(want.as_str()))
+            && entry.files.iter().all(|(raw, want)| {
+                hash_watch_path(&self.roots.resolve(raw)).is_ok_and(|got| got == *want)
             })
-        });
-        if !pinned_ok {
-            return false;
-        }
-        let files_ok = entry["files"].as_array().is_some_and(|files| {
-            files.iter().all(|f| {
-                let raw = f[0].as_str().unwrap_or_default();
-                let want = f[1].as_str();
-                let abs = self.roots.resolve(raw);
-                hash_watch_path(&abs).is_ok_and(|got| Some(got.as_str()) == want)
-            })
-        });
-        if !files_ok {
-            return false;
-        }
-        self.scan().is_ok_and(|s| s == entry["scan"])
+            && self.scan().is_ok_and(|scan| scan == entry.scan)
     }
 
-    fn replay(&self, store: &CasStore, result_hex: &str) -> io::Result<()> {
-        let result_digest = Digest::from_hex(result_hex)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let raw = store.read_blob(&result_digest)?;
-        let doc: Value = serde_json::from_slice(&raw)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let out_items = doc["out"]
-            .as_array()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing out"))?;
-
-        struct PlannedBsOut {
-            dest: PathBuf,
-            blob: Digest,
-            executable: bool,
-        }
-        let mut planned: Vec<PlannedBsOut> = Vec::with_capacity(out_items.len());
-        for item in out_items {
-            let rel = item["rel"]
-                .as_str()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing out rel"))?;
-            if rel.is_empty()
-                || rel.contains('\0')
-                || rel.starts_with('/')
-                || rel.starts_with('\\')
-                || Path::new(rel)
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "unsafe build-script output path",
-                ));
-            }
-            let blob_hex = item["blob"].as_str().unwrap_or_default();
-            let blob = Digest::from_hex(blob_hex)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if !store.verify_blob(&blob) {
+    fn replay(&self, store: &CasStore, result: &ScriptResult) -> io::Result<()> {
+        for item in &result.out {
+            if !store.verify_blob(&item.blob) {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt blob"));
             }
-            let executable = item["executable"].as_bool().unwrap_or(false);
-            let dest = self.out_dir.join(rel);
-            planned.push(PlannedBsOut {
-                dest,
-                blob,
-                executable,
-            });
         }
-        for out in planned {
-            install_new_inode_atomic(&store.blob_path(&out.blob), &out.dest, out.executable)?;
+        for item in &result.out {
+            install_new_inode_atomic(
+                &store.blob_path(&item.blob),
+                &self.out_dir.join(&item.rel),
+                item.executable,
+            )?;
         }
 
-        let stdout = self
-            .roots
-            .restore(doc["stdout"].as_str().unwrap_or_default());
-        let stderr = self
-            .roots
-            .restore(doc["stderr"].as_str().unwrap_or_default());
-        io::stdout().write_all(stdout.as_bytes())?;
-        io::stderr().write_all(stderr.as_bytes())?;
+        io::stdout().write_all(self.roots.restore(&result.stdout).as_bytes())?;
+        io::stderr().write_all(self.roots.restore(&result.stderr).as_bytes())?;
         Ok(())
     }
 
     fn ingest(
         &self,
         store: &CasStore,
-        key: &str,
+        key: ScriptKey,
         started: SystemTime,
         stdout: &str,
         stderr: &str,
-    ) -> io::Result<Option<(Vec<u8>, Vec<Digest>)>> {
+    ) -> io::Result<Option<ScriptEntry>> {
         let mut files = Vec::new();
         let mut env = Vec::new();
         for line in stdout.lines() {
@@ -557,119 +475,77 @@ impl BuildScriptRun {
                 {
                     return Err(io::Error::other("input modified during script run"));
                 }
-                files.push(json!([self.roots.normalize(p), hash_watch_path(&abs)?]));
+                files.push((self.roots.normalize(p), hash_watch_path(&abs)?));
             } else if let Some(name) = directive.strip_prefix("rerun-if-env-changed=") {
                 match std::env::var(name) {
-                    Ok(v) => env.push(json!([name, self.roots.normalize(&v)])),
-                    Err(std::env::VarError::NotPresent) => env.push(json!([name, null])),
+                    Ok(v) => env.push((name.to_string(), Some(self.roots.normalize(&v)))),
+                    Err(std::env::VarError::NotPresent) => env.push((name.to_string(), None)),
                     Err(e) => return Err(io::Error::other(e)),
                 }
             }
         }
 
-        let mut produced = Vec::new();
-        if self.out_dir.is_dir() {
-            walk_files(&self.out_dir, false, &mut produced)?;
-        }
-        let mut out_items = Vec::with_capacity(produced.len());
-        let mut required_blobs: Vec<Digest> = Vec::with_capacity(produced.len() + 1);
+        let produced = if self.out_dir.is_dir() {
+            walk_regular_files(&self.out_dir, &|_| false)?
+        } else {
+            Vec::new()
+        };
+        let mut out = Vec::with_capacity(produced.len());
         let mut baked: BTreeSet<&'static str> = BTreeSet::new();
         for p in produced {
             let (blob, tokens) = store.put_file_and_scan(&p, &self.roots.baked_needles)?;
             for tok in tokens {
                 baked.insert(tok);
             }
-            required_blobs.push(blob);
             let executable = is_executable_file(&p);
             let rel = p.strip_prefix(&self.out_dir).map_err(io::Error::other)?;
             let rel_str = rel
                 .to_str()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 out file"))?;
-            out_items.push(json!({
-                "rel": rel_str,
-                "blob": blob.to_hex(),
-                "executable": executable,
-            }));
+            out.push(ScriptOutput {
+                rel: rel_str.to_string(),
+                blob,
+                executable,
+            });
         }
 
-        let result_doc = json!({
-            "out": out_items,
-            "stdout": self.roots.normalize(stdout),
-            "stderr": self.roots.normalize(stderr),
-        });
-        let result_bytes = serde_json::to_vec(&result_doc)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let result_digest = store.put_bytes(&result_bytes)?;
-        required_blobs.push(result_digest);
-
-        let pinned: Vec<Value> = baked
-            .into_iter()
-            .filter_map(|tok| self.roots.root_for(tok).map(|r| json!([tok, r])))
-            .collect();
-        let is_portable = pinned.is_empty();
-        let entry = json!({
-            "files": files,
-            "env": env,
-            "scan": self.scan()?,
-            "pinned": pinned,
-            "result": result_digest.to_hex(),
-        });
-        let entry_bytes = serde_json::to_vec(&entry)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let entry_id = Digest::hash_bytes(&entry_bytes).to_hex();
-        let entry_path = bs_key_dir(store, key).join(format!("{entry_id}.json"));
-        write_atomic(&entry_path, &entry_bytes)?;
-        if is_portable {
-            Ok(Some((entry_bytes, required_blobs)))
-        } else {
-            Ok(None)
-        }
+        let result = ScriptResult {
+            out,
+            stdout: self.roots.normalize(stdout),
+            stderr: self.roots.normalize(stderr),
+        };
+        let entry = ScriptEntry {
+            files,
+            env,
+            scan: self.scan()?,
+            pinned: baked
+                .into_iter()
+                .filter_map(|tok| Some((tok.to_string(), self.roots.root_for(tok)?.to_string())))
+                .collect(),
+            result: store.put_bytes(&result.encode())?,
+        };
+        store.publish_script_entry(key, &entry)?;
+        Ok(entry.pinned.is_empty().then_some(entry))
     }
 }
 
-fn bs_key_dir(store: &CasStore, key: &str) -> PathBuf {
-    store
-        .root()
-        .join("buildscripts")
-        .join(&key[..2])
-        .join(key)
-}
-
-fn bs_lock_path(store: &CasStore, key: &str) -> PathBuf {
+fn bs_lock_path(store: &CasStore, key: ScriptKey) -> PathBuf {
+    let hex = key.0.to_hex();
     store
         .root()
         .join("probes")
         .join("bs")
-        .join(&key[..2])
-        .join(format!("{key}.lock"))
+        .join(&hex[..2])
+        .join(format!("{hex}.lock"))
 }
 
-fn load_bs_entries(store: &CasStore, key: &str) -> Vec<Value> {
-    let dir = bs_key_dir(store, key);
-    let Ok(rd) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in rd.filter_map(Result::ok) {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        if let Ok(bytes) = fs::read(&path)
-            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-        {
-            out.push(val);
-        }
-    }
-    out
-}
-
-fn try_replay_bs(run: &BuildScriptRun, store: &CasStore, key: &str) -> bool {
+fn try_replay_bs(run: &BuildScriptRun, store: &CasStore, key: ScriptKey) -> bool {
     let _gc = store.shared_gc_lease().ok();
-    for entry in load_bs_entries(store, key) {
+    for (entry_id, entry) in store.load_script_entries(key) {
         if run.matches(&entry)
-            && let Some(res_hex) = entry["result"].as_str()
-            && run.replay(store, res_hex).is_ok()
+            && let Ok(result) = store.load_script_result(&entry)
+            && store.mark_script_used(key, entry_id).is_ok()
+            && run.replay(store, &result).is_ok()
         {
             return true;
         }
@@ -681,54 +557,24 @@ fn try_remote_replay_bs(
     run: &BuildScriptRun,
     store: &CasStore,
     remote: &RemoteCas,
-    key: &str,
+    key: ScriptKey,
 ) -> bool {
     let Ok(_gc) = store.shared_gc_lease() else {
         return false;
     };
-    for (entry_digest, entry_bytes) in remote.pull_script_candidates(key) {
-        let Ok(entry) = serde_json::from_slice::<Value>(&entry_bytes) else {
-            continue;
-        };
-        if !run.matches(&entry) {
+    for entry in remote.pull_script_candidates(key) {
+        if !run.matches(&entry) || !remote.fetch_blobs_into_store(store, &[entry.result]) {
             continue;
         }
-        let Some(res_hex) = entry["result"].as_str() else {
+        let Ok(result) = store.load_script_result(&entry) else {
             continue;
         };
-        let Ok(res_digest) = Digest::from_hex(res_hex) else {
-            continue;
-        };
-        if !remote.fetch_blobs_into_store(store, &[res_digest]) {
+        let required: Vec<Digest> = entry.required_blobs(&result).into_iter().collect();
+        if !remote.fetch_blobs_into_store(store, &required) {
             continue;
         }
-        let Ok(res_raw) = store.read_blob(&res_digest) else {
-            continue;
-        };
-        let Ok(res_doc) = serde_json::from_slice::<Value>(&res_raw) else {
-            continue;
-        };
-        let Some(out_items) = res_doc["out"].as_array() else {
-            continue;
-        };
-        let mut out_digests = Vec::with_capacity(out_items.len());
-        let mut valid_digests = true;
-        for item in out_items {
-            if let Some(hex) = item["blob"].as_str()
-                && let Ok(d) = Digest::from_hex(hex)
-            {
-                out_digests.push(d);
-            } else {
-                valid_digests = false;
-                break;
-            }
-        }
-        if !valid_digests || !remote.fetch_blobs_into_store(store, &out_digests) {
-            continue;
-        }
-        if run.replay(store, res_hex).is_ok() {
-            let entry_path = bs_key_dir(store, key).join(format!("{}.json", entry_digest.to_hex()));
-            let _ = write_atomic(&entry_path, &entry_bytes);
+        if run.replay(store, &result).is_ok() {
+            let _ = store.publish_script_entry(key, &entry);
             return true;
         }
     }
@@ -748,33 +594,49 @@ fn tee(mut from: impl Read, mut to: impl Write) -> io::Result<String> {
     String::from_utf8(all).map_err(io::Error::other)
 }
 
-fn run_real_passthrough(real: &Path, args: &[OsString]) -> ExitCode {
+fn run_real_passthrough(real: &Path, args: &[OsString]) -> i32 {
     match Command::new(real).args(args).status() {
-        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+        Ok(status) => child_exit_code(status),
         Err(err) => {
-            eprintln!("hstn: failed to execute build script {}: {err}", real.display());
-            ExitCode::from(127)
+            eprintln!(
+                "hstn: failed to execute build script {}: {err}",
+                real.display()
+            );
+            EXIT_NOT_EXECUTED
         }
     }
 }
 
-pub fn run_trampoline(argv0: &Path, args: Vec<OsString>, home: PathBuf, bundle: Digest) -> ExitCode {
+pub fn run_trampoline(argv0: &Path, args: Vec<OsString>, home: PathBuf, bundle: Digest) -> i32 {
     if std::env::var_os("HSTN_NO_REUSE").is_some_and(|v| v == "1") {
         let Some(real) = find_real_executable(argv0) else {
-            eprintln!("hstn: missing real build script next to {}", argv0.display());
-            return ExitCode::from(127);
+            eprintln!(
+                "hstn: missing real build script next to {}",
+                argv0.display()
+            );
+            return EXIT_NOT_EXECUTED;
         };
         return run_real_passthrough(&real, &args);
     }
 
     let Some(run) = BuildScriptRun::from_env(argv0, args.clone()) else {
         let Some(real) = find_real_executable(argv0) else {
-            eprintln!("hstn: missing real build script next to {}", argv0.display());
-            return ExitCode::from(127);
+            eprintln!(
+                "hstn: missing real build script next to {}",
+                argv0.display()
+            );
+            return EXIT_NOT_EXECUTED;
         };
         return run_real_passthrough(&real, &args);
     };
 
+    let remote = match RemoteCas::from_env(&home) {
+        Ok(remote) => remote,
+        Err(err) => {
+            eprintln!("hstn: {err}");
+            return EXIT_FAILURE;
+        }
+    };
     let Ok(store) = CasStore::open(home.clone()) else {
         log_script_event("script-miss", &run.pkg_name);
         return run_real_passthrough(&run.real, &run.args);
@@ -785,23 +647,22 @@ pub fn run_trampoline(argv0: &Path, args: Vec<OsString>, home: PathBuf, bundle: 
         return run_real_passthrough(&run.real, &run.args);
     };
 
-    if try_replay_bs(&run, &store, &key) {
+    if try_replay_bs(&run, &store, key) {
         log_script_event("script-hit", &run.pkg_name);
-        return ExitCode::SUCCESS;
+        return EXIT_SUCCESS;
     }
 
-    let lock = FileLock::acquire_exclusive(&bs_lock_path(&store, &key)).ok();
-    if try_replay_bs(&run, &store, &key) {
+    let lock = FileLock::acquire_exclusive(&bs_lock_path(&store, key)).ok();
+    if try_replay_bs(&run, &store, key) {
         log_script_event("script-hit", &run.pkg_name);
-        return ExitCode::SUCCESS;
+        return EXIT_SUCCESS;
     }
 
-    let remote = RemoteCas::from_env(&home);
     if let Some(remote_cas) = remote.as_ref()
-        && try_remote_replay_bs(&run, &store, remote_cas, &key)
+        && try_remote_replay_bs(&run, &store, remote_cas, key)
     {
         log_script_event("script-hit", &run.pkg_name);
-        return ExitCode::SUCCESS;
+        return EXIT_SUCCESS;
     }
 
     let started = SystemTime::now();
@@ -814,7 +675,7 @@ pub fn run_trampoline(argv0: &Path, args: Vec<OsString>, home: PathBuf, bundle: 
         Ok(c) => c,
         Err(err) => {
             eprintln!("hstn: build script spawn failed: {err}");
-            return ExitCode::from(127);
+            return EXIT_NOT_EXECUTED;
         }
     };
     let err_pipe = child.stderr.take().unwrap();
@@ -828,52 +689,173 @@ pub fn run_trampoline(argv0: &Path, args: Vec<OsString>, home: PathBuf, bundle: 
         Ok(s) => s,
         Err(err) => {
             eprintln!("hstn: build script wait failed: {err}");
-            return ExitCode::from(127);
+            return EXIT_NOT_EXECUTED;
         }
     };
     log_script_event("script-miss", &run.pkg_name);
-    let mut push_payload: Option<(Vec<u8>, Vec<Digest>)> = None;
+    let mut portable_entry: Option<ScriptEntry> = None;
     if status.success()
         && let (Ok(out_s), Ok(err_s)) = (&out, &err)
     {
-        push_payload = store
+        portable_entry = store
             .shared_gc_lease()
-            .and_then(|_gc| run.ingest(&store, &key, started, out_s, err_s))
+            .and_then(|_gc| run.ingest(&store, key, started, out_s, err_s))
             .ok()
             .flatten();
     }
     drop(lock);
-    if let (Some(remote_cas), Some((entry_bytes, required_blobs))) =
-        (remote.as_ref(), push_payload.as_ref())
-    {
-        let _ = remote_cas.push_script_entry(&store, &key, entry_bytes, required_blobs);
+    if let (Some(remote_cas), Some(entry)) = (remote.as_ref(), portable_entry.as_ref()) {
+        let _ = remote_cas.push_script_entry(&store, key, entry);
     }
-    ExitCode::from(status.code().unwrap_or(1) as u8)
+    child_exit_code(status)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+
+    fn script_run(name: &str) -> (PathBuf, BuildScriptRun, CasStore) {
+        let dir = std::env::temp_dir().join(format!("hstn-bs-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pkg = dir.join("pkg");
+        let target = dir.join("target");
+        let out_dir = target
+            .join("debug")
+            .join("build")
+            .join("demo-0000")
+            .join("out");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        let store = CasStore::open(dir.join("home")).unwrap();
+        let run = BuildScriptRun {
+            real: dir.join("build-script-build"),
+            args: Vec::new(),
+            roots: RootMap::new(pkg.clone(), out_dir.clone(), target, dir.join("cargo")),
+            out_dir,
+            manifest: pkg,
+            pkg_name: "demo".into(),
+            path_package: true,
+        };
+        (dir, run, store)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_directory_containing_a_symlink_is_never_cached() {
+        let (dir, run, store) = script_run("watch-symlink");
+        let watched = dir.join("watched");
+        fs::create_dir_all(&watched).unwrap();
+        fs::write(watched.join("real.txt"), b"data").unwrap();
+        let stdout = format!("cargo:rerun-if-changed={}\n", watched.display());
+
+        let clean_key = ScriptKey(Digest::hash_bytes(b"clean"));
+        run.ingest(&store, clean_key, SystemTime::now(), &stdout, "")
+            .unwrap();
+        assert_eq!(store.load_script_entries(clean_key).len(), 1);
+        assert!(try_replay_bs(&run, &store, clean_key));
+
+        std::os::unix::fs::symlink(watched.join("real.txt"), watched.join("link.txt")).unwrap();
+        assert!(!try_replay_bs(&run, &store, clean_key));
+
+        let linked_key = ScriptKey(Digest::hash_bytes(b"linked"));
+        assert!(
+            run.ingest(&store, linked_key, SystemTime::now(), &stdout, "")
+                .is_err()
+        );
+        assert!(store.load_script_entries(linked_key).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn published_script_entry_blobs_survive_gc_and_replay() {
+        let (dir, run, store) = script_run("gc-roots");
+        let generated = run.out_dir.join("gen").join("generated.rs");
+        fs::create_dir_all(generated.parent().unwrap()).unwrap();
+        fs::write(&generated, b"pub const N: u32 = 7;\n").unwrap();
+
+        let key = ScriptKey(Digest::hash_bytes(b"gc-roots"));
+        let entry = run
+            .ingest(&store, key, SystemTime::now(), "cargo:rustc-cfg=demo\n", "")
+            .unwrap()
+            .expect("portable entry");
+        let result = store.load_script_result(&entry).unwrap();
+        let orphan = store.put_bytes(b"unreferenced").unwrap();
+
+        store.gc(u64::MAX).unwrap();
+        assert!(!store.has_blob(&orphan));
+        assert_eq!(result.out.len(), 1);
+        for blob in entry.required_blobs(&result) {
+            assert!(store.verify_blob(&blob));
+        }
+
+        fs::remove_file(&generated).unwrap();
+        assert!(try_replay_bs(&run, &store, key));
+        assert_eq!(fs::read(&generated).unwrap(), b"pub const N: u32 = 7;\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replayed_script_entry_outlives_a_newer_unused_one_under_gc() {
+        let (dir, run, store) = script_run("gc-recency");
+        let payload = run.out_dir.join("payload.bin");
+        let publish = |tag: u8| {
+            fs::write(&payload, vec![tag; 32 * 1024]).unwrap();
+            let key = ScriptKey(Digest::hash_bytes(&[tag]));
+            run.ingest(&store, key, SystemTime::now(), "", "").unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            key
+        };
+        let old_key = publish(0x01);
+        let new_key = publish(0x02);
+
+        assert!(try_replay_bs(&run, &store, old_key));
+        assert_eq!(fs::read(&payload).unwrap(), vec![0x01; 32 * 1024]);
+
+        let report = store.gc(48 * 1024).unwrap();
+        assert_eq!(report.removed_buildscripts, 1);
+        assert_eq!(store.load_script_entries(old_key).len(), 1);
+        assert!(store.load_script_entries(new_key).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn root_map_detects_windows_escaped_mixed_and_verbatim_baked_paths() {
         let pkg = PathBuf::from(r"D:\work\WS~1\pkg_a");
         let target = PathBuf::from(r"D:\work\WS~1\target-a");
-        let out_dir = PathBuf::from(r"D:\work\WS~1\target-a\debug\build\bs_taint/28a2cccb993d10d8\out");
+        let out_dir =
+            PathBuf::from(r"D:\work\WS~1\target-a\debug\build\bs_taint/28a2cccb993d10d8\out");
         let cargo = PathBuf::from(r"D:\work\cargo");
         let roots = RootMap::new(pkg, out_dir.clone(), target.clone(), cargo);
 
         let rust_escaped = format!("pub const BAKED: &str = {:?};\n", out_dir.to_str().unwrap());
         let tokens = roots.baked_tokens(rust_escaped.as_bytes());
-        assert!(tokens.contains(&"$HSTN_BS_OUT"), "missing OUT token: {tokens:?}");
-        assert!(tokens.contains(&"$HSTN_BS_TARGET"), "missing TARGET token: {tokens:?}");
+        assert!(
+            tokens.contains(&"$HSTN_BS_OUT"),
+            "missing OUT token: {tokens:?}"
+        );
+        assert!(
+            tokens.contains(&"$HSTN_BS_TARGET"),
+            "missing TARGET token: {tokens:?}"
+        );
 
         let fwd_slash = r#"const P: &str = "D:/work/WS~1/target-a/debug/build/bs_taint";"#;
-        assert!(roots.baked_tokens(fwd_slash.as_bytes()).contains(&"$HSTN_BS_TARGET"));
+        assert!(
+            roots
+                .baked_tokens(fwd_slash.as_bytes())
+                .contains(&"$HSTN_BS_TARGET")
+        );
         assert_eq!(roots.root_for("$HSTN_BS_TARGET"), target.to_str());
         assert_eq!(
             roots.restore("cargo:rustc-link-search=native=$HSTN_BS_OUT"),
-            format!("cargo:rustc-link-search=native={}", out_dir.to_str().unwrap())
+            format!(
+                "cargo:rustc-link-search=native={}",
+                out_dir.to_str().unwrap()
+            )
         );
 
         let verbatim = RootMap::new(
@@ -888,6 +870,9 @@ mod tests {
                 .baked_tokens(stripped_escaped.as_bytes())
                 .contains(&"$HSTN_BS_TARGET")
         );
-        assert_eq!(verbatim.root_for("$HSTN_BS_TARGET"), Some(r"D:\work\longname\target-a"));
+        assert_eq!(
+            verbatim.root_for("$HSTN_BS_TARGET"),
+            Some(r"D:\work\longname\target-a")
+        );
     }
 }

@@ -5,15 +5,11 @@ pub mod path;
 pub mod sched;
 pub mod validate;
 
-pub use codec::{
-    CodecError, decode_generation, decode_session, decode_view, encode_generation, encode_session,
-    encode_view,
-};
-pub use digest::{CanonicalHasher, Digest, DigestError};
+pub use codec::{CodecError, decode_generation, decode_session, encode_generation, encode_session};
+pub use digest::{CanonicalHasher, Digest, DigestError, decode_hex, encode_hex};
 pub use model::{
-    ArchiveMember, Body, CrateType, ExternMap, Generation, Interface, InterfaceId, LinkAction,
-    LinkActionId, ProbeId, ProbeSpec, Read, SCHEMA_VERSION, Session, SessionId, TargetKind, UnitId,
-    UnitSpec, View, ViewEntry, ViewError,
+    ArchiveMember, Body, CrateType, ExternMap, Generation, Interface, InterfaceId, ProbeId,
+    ProbeSpec, Read, SCHEMA_VERSION, Session, SessionId, TargetKind, UnitId, UnitSpec,
 };
 pub use path::{ArgToken, RPath, RPathError, Root};
 pub use sched::{
@@ -36,9 +32,7 @@ mod tests {
         files: BTreeMap<RPath, Digest>,
         existing: BTreeSet<RPath>,
         envs: BTreeMap<String, Digest>,
-        trees: BTreeMap<RPath, Digest>,
         roots: BTreeMap<Root, Digest>,
-        spans: BTreeMap<InterfaceId, Digest>,
         blobs: BTreeSet<Digest>,
     }
 
@@ -55,16 +49,8 @@ mod tests {
             self.envs.get(name).copied()
         }
 
-        fn tree_digest(&self, path: &RPath) -> Option<Digest> {
-            self.trees.get(path).copied()
-        }
-
         fn root_value_digest(&self, root: Root) -> Option<Digest> {
             self.roots.get(&root).copied()
-        }
-
-        fn spans_digest(&self, interface: InterfaceId) -> Option<Digest> {
-            self.spans.get(&interface).copied()
         }
 
         fn has_blob(&self, digest: &Digest) -> bool {
@@ -90,14 +76,10 @@ mod tests {
     fn sample_generation_and_oracle() -> (Generation, MockOracle) {
         let src = RPath::from_utf8(Root::Ws, "src/lib.rs").unwrap();
         let absent = RPath::from_utf8(Root::Ws, "src/foo.rs").unwrap();
-        let tree = RPath::from_utf8(Root::Ws, "macros").unwrap();
         let dep_iface = InterfaceId(d("dep-rmeta"));
         let rmeta = d("rmeta");
-        let member = d("cgu-0");
-        let spans = d("spans");
-        let dbg = d("dbg");
+        let object = d("cgu-0");
         let diag = d("diag");
-        let dbg_root = d("dbg-root");
 
         let mut externs = ExternMap::default();
         externs.insert("dep", dep_iface);
@@ -106,7 +88,10 @@ mod tests {
             host: "aarch64-apple-darwin".into(),
             linker_id: d("ld"),
             unit_id: sample_unit(TargetKind::Lib, &[CrateType::Rlib]).unit_id(),
-            args: vec![ArgToken::literal("--edition=2024"), ArgToken::Path(src.clone())],
+            args: vec![
+                ArgToken::literal("--edition=2024"),
+                ArgToken::Path(src.clone()),
+            ],
             externs,
         }
         .probe_id();
@@ -116,9 +101,7 @@ mod tests {
                 path: src.clone(),
                 digest: d("src-v1"),
             },
-            Read::Absent {
-                path: absent,
-            },
+            Read::Absent { path: absent },
             Read::Env {
                 name: "DEMO_FLAG".into(),
                 value: None,
@@ -127,17 +110,9 @@ mod tests {
                 name: "DEMO_EMPTY".into(),
                 value: Some(Digest::hash_bytes(b"")),
             },
-            Read::Tree {
-                path: tree.clone(),
-                digest: d("tree-v1"),
-            },
             Read::RootValue {
                 root: Root::Ws,
                 digest: d("ws-root-a"),
-            },
-            Read::Spans {
-                interface: dep_iface,
-                digest: d("dep-spans-v1"),
             },
         ];
 
@@ -146,24 +121,28 @@ mod tests {
             reads,
             interface: Interface { rmeta },
             body: Body {
-                members: vec![ArchiveMember {
-                    name: "cgu.0.rcgu.o".into(),
-                    digest: member,
-                }],
-                spans,
-                debug: vec![dbg],
+                members: vec![
+                    ArchiveMember {
+                        name: "debug/deps/libdemo.rmeta".into(),
+                        digest: rmeta,
+                    },
+                    ArchiveMember {
+                        name: "debug/deps/demo.cgu.0.rcgu.o".into(),
+                        digest: object,
+                    },
+                ],
             },
             diagnostics: diag,
             session: Some(SessionId(d("sess-1"))),
-            debug_roots: vec![dbg_root],
+            debug_roots: vec![object],
         };
 
         let mut oracle = MockOracle::default();
         oracle.files.insert(src, d("src-v1"));
-        oracle.envs.insert("DEMO_EMPTY".into(), Digest::hash_bytes(b""));
-        oracle.trees.insert(tree, d("tree-v1"));
+        oracle
+            .envs
+            .insert("DEMO_EMPTY".into(), Digest::hash_bytes(b""));
         oracle.roots.insert(Root::Ws, d("ws-root-a"));
-        oracle.spans.insert(dep_iface, d("dep-spans-v1"));
         for blob in generation.required_blobs() {
             oracle.blobs.insert(blob);
         }
@@ -199,40 +178,65 @@ mod tests {
     #[test]
     fn validate_accepts_matching_inputs_and_rejects_every_single_mutation() {
         let (generation, oracle) = sample_generation_and_oracle();
-        assert!(generation.pins_workspace_root());
         assert!(validate(generation.clone(), &oracle).is_ok());
 
         let mut m = sample_generation_and_oracle();
-        m.1.files.insert(RPath::from_utf8(Root::Ws, "src/lib.rs").unwrap(), d("src-v2"));
-        assert!(matches!(validate(m.0, &m.1), Err(ValidationError::FileMismatch(_))));
+        m.1.files.insert(
+            RPath::from_utf8(Root::Ws, "src/lib.rs").unwrap(),
+            d("src-v2"),
+        );
+        assert!(matches!(
+            validate(m.0, &m.1),
+            Err(ValidationError::FileMismatch(_))
+        ));
 
         let mut m = sample_generation_and_oracle();
-        m.1.existing.insert(RPath::from_utf8(Root::Ws, "src/foo.rs").unwrap());
-        assert!(matches!(validate(m.0, &m.1), Err(ValidationError::UnexpectedFile(_))));
+        m.1.existing
+            .insert(RPath::from_utf8(Root::Ws, "src/foo.rs").unwrap());
+        assert!(matches!(
+            validate(m.0, &m.1),
+            Err(ValidationError::UnexpectedFile(_))
+        ));
 
         let mut m = sample_generation_and_oracle();
         m.1.envs.insert("DEMO_FLAG".into(), Digest::hash_bytes(b""));
-        assert!(matches!(validate(m.0, &m.1), Err(ValidationError::EnvMismatch(ref k)) if k == "DEMO_FLAG"));
+        assert!(
+            matches!(validate(m.0, &m.1), Err(ValidationError::EnvMismatch(ref k)) if k == "DEMO_FLAG")
+        );
 
         let mut m = sample_generation_and_oracle();
         m.1.envs.remove("DEMO_EMPTY");
-        assert!(matches!(validate(m.0, &m.1), Err(ValidationError::EnvMismatch(ref k)) if k == "DEMO_EMPTY"));
-
-        let mut m = sample_generation_and_oracle();
-        m.1.trees.insert(RPath::from_utf8(Root::Ws, "macros").unwrap(), d("tree-v2"));
-        assert!(matches!(validate(m.0, &m.1), Err(ValidationError::TreeMismatch(_))));
+        assert!(
+            matches!(validate(m.0, &m.1), Err(ValidationError::EnvMismatch(ref k)) if k == "DEMO_EMPTY")
+        );
 
         let mut m = sample_generation_and_oracle();
         m.1.roots.insert(Root::Ws, d("ws-root-b"));
-        assert_eq!(validate(m.0, &m.1), Err(ValidationError::RootValueMismatch(Root::Ws)));
+        assert_eq!(
+            validate(m.0, &m.1),
+            Err(ValidationError::RootValueMismatch(Root::Ws))
+        );
 
         let mut m = sample_generation_and_oracle();
-        m.1.spans.insert(InterfaceId(d("dep-rmeta")), d("dep-spans-v2"));
-        assert!(matches!(validate(m.0, &m.1), Err(ValidationError::SpansMismatch(_))));
+        m.1.blobs.remove(&d("cgu-0"));
+        assert_eq!(
+            validate(m.0, &m.1),
+            Err(ValidationError::MissingBlob(d("cgu-0")))
+        );
+    }
 
-        let mut m = sample_generation_and_oracle();
-        m.1.blobs.remove(&d("dbg-root"));
-        assert_eq!(validate(m.0, &m.1), Err(ValidationError::MissingBlob(d("dbg-root"))));
+    #[test]
+    fn required_blobs_lists_shared_digests_once() {
+        let (generation, _) = sample_generation_and_oracle();
+        assert_eq!(
+            generation.interface.rmeta,
+            generation.body.members[0].digest
+        );
+        assert_eq!(generation.debug_roots[0], generation.body.members[1].digest);
+        let blobs: Vec<Digest> = generation.required_blobs().into_iter().collect();
+        let mut expected = vec![d("rmeta"), d("cgu-0"), d("diag")];
+        expected.sort();
+        assert_eq!(blobs, expected);
     }
 
     #[test]
@@ -266,12 +270,16 @@ mod tests {
             SessionForkCandidate {
                 id: s1,
                 unit,
-                files: [(a.clone(), d("a1")), (b.clone(), d("b0"))].into_iter().collect(),
+                files: [(a.clone(), d("a1")), (b.clone(), d("b0"))]
+                    .into_iter()
+                    .collect(),
             },
             SessionForkCandidate {
                 id: s2,
                 unit,
-                files: [(a.clone(), d("a1")), (b.clone(), d("b1"))].into_iter().collect(),
+                files: [(a.clone(), d("a1")), (b.clone(), d("b1"))]
+                    .into_iter()
+                    .collect(),
             },
             SessionForkCandidate {
                 id: s3,
@@ -309,7 +317,6 @@ mod tests {
             phase: Phase::Front,
             predicted_bytes: 14 << 30,
             threads: 1,
-            priority: true,
         };
         assert_eq!(
             evaluate_admission(&budget, &[], &huge_req),
@@ -329,7 +336,6 @@ mod tests {
             phase: Phase::Front,
             predicted_bytes: 7 << 30,
             threads: 1,
-            priority: true,
         };
         assert_eq!(
             evaluate_admission(&budget, &active, &sibling_req),
@@ -339,10 +345,9 @@ mod tests {
         let small_other = AdmissionRequest {
             unit: other_unit,
             package_family: "other".into(),
-            phase: Phase::Back,
+            phase: Phase::Front,
             predicted_bytes: 1 << 30,
             threads: 1,
-            priority: false,
         };
         assert_eq!(
             evaluate_admission(&budget, &active, &small_other),
@@ -357,6 +362,24 @@ mod tests {
             evaluate_admission(&budget, &active, &wide_other),
             AdmissionDecision::Wait(WaitReason::CpuSlotsFull)
         );
+
+        let fills_limit = AdmissionRequest {
+            threads: 1,
+            predicted_bytes: 6 << 30,
+            ..wide_other
+        };
+        assert_eq!(
+            evaluate_admission(&budget, &active, &fills_limit),
+            AdmissionDecision::Admit
+        );
+        let exceeds_limit = AdmissionRequest {
+            predicted_bytes: (6 << 30) + 1,
+            ..fills_limit
+        };
+        assert_eq!(
+            evaluate_admission(&budget, &active, &exceeds_limit),
+            AdmissionDecision::Wait(WaitReason::MemoryBudget)
+        );
     }
 
     #[test]
@@ -370,7 +393,10 @@ mod tests {
         );
         let mut with_extra = encoded.clone();
         with_extra.push(0x99);
-        assert_eq!(decode_generation(&with_extra), Err(CodecError::TrailingBytes(1)));
+        assert_eq!(
+            decode_generation(&with_extra),
+            Err(CodecError::TrailingBytes(1))
+        );
 
         let sess = Session {
             base: Some(SessionId(d("base"))),
@@ -379,31 +405,58 @@ mod tests {
             products: vec![d("p1"), d("p2")],
         };
         assert_eq!(decode_session(&encode_session(&sess)), Ok(sess));
+    }
 
-        let view = View::new(vec![ViewEntry {
-            target_rel: RPath::from_utf8(Root::Target, "debug/demo").unwrap(),
-            blob: d("bin"),
-            executable: true,
-        }])
-        .unwrap();
-        assert_eq!(decode_view(&encode_view(&view)), Ok(view));
+    #[test]
+    fn decode_generation_rejects_retired_tags_and_previous_magic() {
+        const MAGIC_VERSION_OFFSET: usize = 4;
+        const FIRST_READ_OFFSET: usize = 6 + 1 + 32 + 4;
+        let (generation, _) = sample_generation_and_oracle();
+        let encoded = encode_generation(&generation);
+        let with_byte = |offset: usize, value: u8| {
+            let mut patched = encoded.clone();
+            patched[offset] = value;
+            decode_generation(&patched)
+        };
 
-        assert!(matches!(
-            View::new(vec![ViewEntry {
-                target_rel: RPath::from_utf8(Root::Ws, "oops").unwrap(),
-                blob: d("bin"),
-                executable: false,
-            }]),
-            Err(ViewError::NonTargetRoot(Root::Ws))
-        ));
+        assert_eq!(with_byte(FIRST_READ_OFFSET, 0), Ok(generation));
+        for tag in [3, 5] {
+            assert_eq!(
+                with_byte(FIRST_READ_OFFSET, tag),
+                Err(CodecError::InvalidEnum(tag))
+            );
+        }
+        for root in [4, 5] {
+            assert_eq!(
+                with_byte(FIRST_READ_OFFSET + 1, root),
+                Err(CodecError::InvalidEnum(root))
+            );
+        }
+        assert_eq!(
+            with_byte(MAGIC_VERSION_OFFSET, b'2'),
+            Err(CodecError::BadMagic)
+        );
+    }
+
+    #[test]
+    fn hex_round_trips_and_rejects_malformed_input() {
+        let bytes: Vec<u8> = (0..=u8::MAX).collect();
+        assert_eq!(decode_hex(&encode_hex(&bytes)), Ok(bytes));
+        assert_eq!(encode_hex(&[0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
+        assert_eq!(decode_hex("A0fF"), Ok(vec![0xa0, 0xff]));
+        assert_eq!(decode_hex("abc"), Err(DigestError::InvalidLength(3)));
+        assert_eq!(decode_hex("0g"), Err(DigestError::InvalidHexByte(b'g')));
     }
 
     #[test]
     fn digest_hex_round_trip() {
         let h = d("houston");
         assert_eq!(Digest::from_hex(&h.to_hex()), Ok(h));
-        assert!(Digest::from_hex("abcd").is_err());
-        assert!(Digest::from_hex(&"z".repeat(64)).is_err());
+        assert_eq!(Digest::from_hex("abcd"), Err(DigestError::InvalidLength(4)));
+        assert_eq!(
+            Digest::from_hex(&"z".repeat(64)),
+            Err(DigestError::InvalidHexByte(b'z'))
+        );
     }
 
     #[test]
@@ -419,14 +472,14 @@ mod tests {
             unit,
             phase: Phase::Front,
             warmth: Warmth::Warm {
-                dirty_cgu_bucket: RssPredictor::dirty_cgu_bucket(1),
+                dirty_cgu_bucket: 1,
             },
         };
         let link_key = RssKey {
             unit,
             phase: Phase::Link,
             warmth: Warmth::Warm {
-                dirty_cgu_bucket: RssPredictor::dirty_cgu_bucket(1),
+                dirty_cgu_bucket: 1,
             },
         };
 
@@ -459,7 +512,6 @@ mod tests {
             phase: Phase::Front,
             predicted_bytes: 256 << 20,
             threads: 1,
-            priority: true,
         };
         let idle_swap_budget = Budget {
             total_bytes: 16 << 30,

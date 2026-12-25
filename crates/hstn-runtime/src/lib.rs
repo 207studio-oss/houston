@@ -1,50 +1,60 @@
+mod config;
 pub mod digest_cache;
 pub mod leases;
 pub mod oracle;
+mod protocol;
 pub mod remote;
+pub mod script;
 pub mod server;
 pub mod session;
 pub mod singleflight;
 pub mod store;
 
+pub use config::{
+    configured_cap_bytes, configured_min_free_disk_bytes, hstn_home, parse_byte_size,
+    resolve_rustc_driver,
+};
 pub use digest_cache::DigestCache;
 pub use leases::{LeaseGuard, LeaseTable, RssStore, live_host_budget};
 pub use oracle::{FsOracle, RootBindings, hash_tree};
-pub use remote::{RemoteCas, RemoteConfig, RemoteEndpoint, RemoteHealth};
+pub use protocol::BearerToken;
+pub use remote::{RemoteCas, RemoteConfig, RemoteEndpoint, RemoteHealth, RemoteHost};
+pub use script::{ScriptEntry, ScriptKey, ScriptOutput, ScriptResult};
 pub use server::{CasServerConfig, RunningCasServer, serve_cas_blocking, spawn_cas_server};
 pub use session::{
     SessionForkRecord, crate_dir_has_active_lock, find_updated_crate_dir, has_active_unit_lock,
-    hydrate_best_fork_session, hydrate_best_fork_session_cached, hydrate_fork_session_with_files,
-    prune_incremental_crate_dir, prune_incremental_sessions, prune_unit_fork_records,
-    snapshot_crate_dir_stamps, snapshot_incremental_session, snapshot_incremental_session_for_dir,
+    hydrate_best_fork_session_cached, prune_incremental_crate_dir, prune_unit_fork_records,
+    snapshot_crate_dir_stamps, snapshot_incremental_session_for_dir,
 };
 pub use singleflight::{
-    ProducerGuard, SingleflightOutcome, enter_singleflight, enter_singleflight_with_remote,
-    lookup_validated,
+    ProducerGuard, SingleflightOutcome, enter_singleflight_with_remote, lookup_validated,
 };
 pub use store::{
-    CasStore, DEFAULT_CAP_BYTES, DEFAULT_MIN_FREE_DISK_BYTES, GcReport, IntegrityReport,
-    StoreUsage, configured_cap_bytes, configured_min_free_disk_bytes, hash_file_streaming,
-    parse_byte_size, scan_file_streaming,
+    CasStore, GcReport, IntegrityReport, StoreUsage, hash_file_streaming, scan_file_streaming,
 };
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::ffi::{OsStr, OsString};
     use std::fs;
-    use std::path::PathBuf;
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpStream};
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::Duration;
 
     use hstn_core::{
-        AdmissionDecision, AdmissionRequest, ArchiveMember, ArgToken, Body, Budget, CrateType,
-        Digest, ExternMap, Generation, Interface, MemoryPressure, Phase, ProbeSpec, RPath, Read,
-        Root, RssKey, Session, TargetKind, UnitSpec, View, ViewEntry, Warmth,
+        AdmissionDecision, AdmissionRequest, ArchiveMember, ArgToken, Body, Budget,
+        CanonicalHasher, CrateType, Digest, ExternMap, Generation, Interface, MemoryPressure,
+        Phase, ProbeId, ProbeSpec, RPath, Read, Root, RssKey, Session, TargetKind, UnitSpec,
+        Warmth,
     };
 
     use super::*;
+    use crate::protocol::ProbeIndex;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hstn-rt-{}-{name}", std::process::id()));
@@ -64,43 +74,89 @@ mod tests {
         }
     }
 
+    fn sample_probe(pkg: &str) -> ProbeId {
+        ProbeSpec {
+            bundle: Digest::hash_bytes(b"bundle"),
+            host: "test-host".into(),
+            linker_id: Digest::hash_bytes(b"lld"),
+            unit_id: sample_unit(pkg, TargetKind::Lib).unit_id(),
+            args: vec![ArgToken::literal("--crate-name"), ArgToken::literal(pkg)],
+            externs: ExternMap::default(),
+        }
+        .probe_id()
+    }
+
+    fn rlib_generation(probe: ProbeId, rmeta: Digest, diagnostics: Digest) -> Generation {
+        Generation {
+            probe,
+            reads: vec![],
+            interface: Interface { rmeta },
+            body: Body {
+                members: vec![ArchiveMember {
+                    name: "lib.rmeta".into(),
+                    digest: rmeta,
+                }],
+            },
+            diagnostics,
+            session: None,
+            debug_roots: vec![],
+        }
+    }
+
+    fn token(raw: &str) -> Option<BearerToken> {
+        Some(BearerToken::parse(raw).unwrap())
+    }
+
+    fn raw_http(addr: SocketAddr, request: &str) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    fn commit_session(inc: &Path, crate_dir: &str, stem: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let session_dir = inc.join(crate_dir).join(format!("{stem}-final"));
+        fs::create_dir_all(&session_dir).unwrap();
+        for (name, bytes) in files {
+            fs::write(session_dir.join(name), bytes).unwrap();
+        }
+        fs::write(inc.join(crate_dir).join(format!("{stem}.lock")), b"").unwrap();
+        session_dir
+    }
+
     #[test]
     fn cas_fs_oracle_validates_and_catches_real_mutations() {
         let dir = temp_dir("oracle");
         let ws = dir.join("ws");
         let target = dir.join("target");
         fs::create_dir_all(ws.join("src")).unwrap();
-        fs::create_dir_all(ws.join("macros")).unwrap();
         fs::write(ws.join("src/lib.rs"), b"pub fn answer() -> u32 { 42 }\n").unwrap();
-        fs::write(ws.join("macros/lib.rs"), b"pub fn derive() {}\n").unwrap();
 
         let store = CasStore::open(dir.join("store")).unwrap();
         let rmeta = store.put_bytes(b"rmeta-bytes").unwrap();
         let obj = store.put_bytes(b"obj-bytes").unwrap();
-        let spans = store.put_bytes(b"spans-bytes").unwrap();
-        let dbg = store.put_bytes(b"dbg-bytes").unwrap();
         let diag = store.put_bytes(b"").unwrap();
         let dbg_root = store.put_bytes(b"dbg-root-bytes").unwrap();
 
         let src_rpath = RPath::from_utf8(Root::Ws, "src/lib.rs").unwrap();
         let absent_rpath = RPath::from_utf8(Root::Ws, "src/extra.rs").unwrap();
-        let tree_rpath = RPath::from_utf8(Root::Ws, "macros").unwrap();
-
         let src_digest = hash_file_streaming(&ws.join("src/lib.rs")).unwrap();
-        let tree_digest = hash_tree(&ws.join("macros")).unwrap();
+        let bindings = RootBindings::new()
+            .with_root(Root::Ws, &ws)
+            .with_root(Root::Target, &target);
 
-        let probe = ProbeSpec {
-            bundle: Digest::hash_bytes(b"bundle"),
-            host: "test-host".into(),
-            linker_id: Digest::hash_bytes(b"lld"),
-            unit_id: sample_unit("demo", TargetKind::Lib).unit_id(),
-            args: vec![ArgToken::Path(src_rpath.clone())],
-            externs: ExternMap::default(),
-        }
-        .probe_id();
+        let set_name = "CARGO_MANIFEST_DIR";
+        let set_value = std::env::var_os(set_name).unwrap();
+        let set_digest = bindings.normalize_env_digest(set_name, Path::new(&set_value));
+        let unset_name = "HSTN_RT_TEST_NEVER_SET";
+        assert!(std::env::var_os(unset_name).is_none());
 
-        let generation = Generation {
-            probe,
+        let generation_with_env = |pkg: &str, name: &str, value: Option<Digest>| Generation {
+            probe: sample_probe(pkg),
             reads: vec![
                 Read::File {
                     path: src_rpath.clone(),
@@ -110,12 +166,12 @@ mod tests {
                     path: absent_rpath.clone(),
                 },
                 Read::Env {
-                    name: "HSTN_TEST_FLAG".into(),
-                    value: Some(Digest::hash_bytes(b"1")),
+                    name: name.into(),
+                    value,
                 },
-                Read::Tree {
-                    path: tree_rpath,
-                    digest: tree_digest,
+                Read::RootValue {
+                    root: Root::Ws,
+                    digest: bindings.root_value_digest(Root::Ws).unwrap(),
                 },
             ],
             interface: Interface { rmeta },
@@ -124,35 +180,47 @@ mod tests {
                     name: "cgu.0.o".into(),
                     digest: obj,
                 }],
-                spans,
-                debug: vec![dbg],
             },
             diagnostics: diag,
             session: None,
             debug_roots: vec![dbg_root],
         };
-        store.publish_generation(&generation).unwrap();
+        let matching = generation_with_env("set", set_name, Some(set_digest));
+        let unset_matching = generation_with_env("unset", unset_name, None);
+        let stale_value =
+            generation_with_env("stale", set_name, Some(Digest::hash_bytes(b"stale")));
+        let stale_unset =
+            generation_with_env("appeared", unset_name, Some(Digest::hash_bytes(b"1")));
+        let removed = generation_with_env("removed", set_name, None);
+        for generation in [
+            &matching,
+            &unset_matching,
+            &stale_value,
+            &stale_unset,
+            &removed,
+        ] {
+            store.publish_generation(generation).unwrap();
+        }
 
-        let bindings = RootBindings::new()
-            .with_root(Root::Ws, &ws)
-            .with_root(Root::Target, &target);
-        let env_ok: BTreeMap<String, Vec<u8>> =
-            [("HSTN_TEST_FLAG".into(), b"1".to_vec())].into_iter().collect();
-        let oracle = FsOracle::new(bindings.clone(), &store).with_env_overrides(env_ok.clone());
-        assert!(lookup_validated(&store, probe, &oracle).unwrap().is_some());
+        let oracle = FsOracle::new(bindings.clone(), &store);
+        let hit = |generation: &Generation| {
+            lookup_validated(&store, generation.probe, &oracle)
+                .unwrap()
+                .is_some()
+        };
+        assert!(hit(&matching));
+        assert!(hit(&unset_matching));
+        assert!(!hit(&stale_value));
+        assert!(!hit(&stale_unset));
+        assert!(!hit(&removed));
 
         fs::write(ws.join("src/extra.rs"), b"mod extra;\n").unwrap();
-        assert!(lookup_validated(&store, probe, &oracle).unwrap().is_none());
+        assert!(!hit(&matching));
         fs::remove_file(ws.join("src/extra.rs")).unwrap();
-        assert!(lookup_validated(&store, probe, &oracle).unwrap().is_some());
+        assert!(hit(&matching));
 
-        fs::write(ws.join("macros/lib.rs"), b"pub fn derive_v2() {}\n").unwrap();
-        assert!(lookup_validated(&store, probe, &oracle).unwrap().is_none());
-        fs::write(ws.join("macros/lib.rs"), b"pub fn derive() {}\n").unwrap();
-
-        let env_bad: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        let oracle_bad_env = FsOracle::new(bindings, &store).with_env_overrides(env_bad);
-        assert!(lookup_validated(&store, probe, &oracle_bad_env).unwrap().is_none());
+        fs::write(ws.join("src/lib.rs"), b"pub fn answer() -> u32 { 43 }\n").unwrap();
+        assert!(!hit(&matching));
 
         let report = store.verify_integrity().unwrap();
         assert_eq!(report.corrupt_blobs.len(), 0);
@@ -162,77 +230,103 @@ mod tests {
     }
 
     #[test]
-    fn roots_only_view_materializes_and_gc_protects_pinned_debug_roots() {
-        let dir = temp_dir("view-gc");
-        let target = dir.join("target");
+    fn normalize_env_digest_relocates_out_dir_only_under_a_virtual_workspace_root() {
+        let out_a = Path::new("/builds/a/target/debug/build/demo-1/out");
+        let out_b = Path::new("/builds/b/target/debug/build/demo-1/out");
+        let plain_a = RootBindings::new().with_root(Root::Target, "/builds/a/target");
+        let virt_a = plain_a.clone().with_virtual_ws_root(b"/virtual".to_vec());
+        let virt_b = RootBindings::new()
+            .with_root(Root::Target, "/builds/b/target")
+            .with_virtual_ws_root(b"/virtual".to_vec());
+
+        assert_eq!(
+            plain_a.normalize_env_digest("OUT_DIR", out_a),
+            Digest::hash_bytes(&hstn_sys::path_to_os_bytes(out_a))
+        );
+        assert_eq!(
+            virt_a.normalize_env_digest("OUT_DIR", out_a),
+            virt_b.normalize_env_digest("OUT_DIR", out_b)
+        );
+        assert_ne!(
+            virt_a.normalize_env_digest("OUT_DIR", out_a),
+            plain_a.normalize_env_digest("OUT_DIR", out_a)
+        );
+        assert_eq!(
+            virt_a.normalize_env_digest("CC", out_a),
+            Digest::hash_bytes(&hstn_sys::path_to_os_bytes(out_a))
+        );
+    }
+
+    #[test]
+    fn hash_tree_keeps_its_encoding_and_rejects_entries_it_cannot_hash() {
+        let dir = temp_dir("hash-tree");
+        let tree = dir.join("tree");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("b.txt"), b"bee").unwrap();
+        fs::write(tree.join("sub").join("a.txt"), b"ay").unwrap();
+
+        let mut expected = CanonicalHasher::new("hstn-tree-1");
+        expected.u64(2);
+        for (rel, bytes) in [
+            (Path::new("b.txt").to_path_buf(), b"bee".as_slice()),
+            (Path::new("sub").join("a.txt"), b"ay".as_slice()),
+        ] {
+            expected
+                .bytes(&hstn_sys::path_to_os_bytes(&rel))
+                .digest(&Digest::hash_bytes(bytes));
+        }
+        assert_eq!(hash_tree(&tree).unwrap(), expected.finalize());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tree.join("b.txt"), tree.join("link.txt")).unwrap();
+            assert!(hash_tree(&tree).is_err());
+            fs::remove_file(tree.join("link.txt")).unwrap();
+            std::os::unix::fs::symlink(tree.join("missing"), tree.join("sub").join("dangling"))
+                .unwrap();
+            assert!(hash_tree(&tree).is_err());
+        }
+        assert!(hash_tree(&dir.join("absent")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_keeps_a_recently_hit_old_generation_over_a_newer_unused_one() {
+        let dir = temp_dir("gc-recency");
         let store = CasStore::open(dir.join("store")).unwrap();
-
-        let bin_blob = store.put_bytes(&vec![0xAA; 8192]).unwrap();
-        let dbg_blob = store.put_bytes(&vec![0xBB; 4096]).unwrap();
-        let old_blob = store.put_bytes(&vec![0xCC; 16384]).unwrap();
         let diag = store.put_bytes(b"").unwrap();
-        let spans = store.put_bytes(b"s").unwrap();
+        let old_blob = store.put_bytes(&vec![0xA1; 32 * 1024]).unwrap();
+        let new_blob = store.put_bytes(&vec![0xB2; 32 * 1024]).unwrap();
+        let old_gen = rlib_generation(sample_probe("old_but_used"), old_blob, diag);
+        let new_gen = rlib_generation(sample_probe("new_but_unused"), new_blob, diag);
 
-        let view = View::new(vec![ViewEntry {
-            target_rel: RPath::from_utf8(Root::Target, "debug/demo").unwrap(),
-            blob: bin_blob,
-            executable: true,
-        }])
-        .unwrap();
-        store.save_view("demo", &view).unwrap();
-        store.materialize_view(&target, &view).unwrap();
-        assert_eq!(fs::read(target.join("debug/demo")).unwrap(), vec![0xAA; 8192]);
+        store.publish_generation(&old_gen).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        store.publish_generation(&new_gen).unwrap();
+        thread::sleep(Duration::from_millis(30));
 
-        let pinned_gen = Generation {
-            probe: ProbeSpec {
-                bundle: Digest::hash_bytes(b"b"),
-                host: "h".into(),
-                linker_id: Digest::hash_bytes(b"l"),
-                unit_id: sample_unit("pinned", TargetKind::Bin).unit_id(),
-                args: vec![],
-                externs: ExternMap::default(),
-            }
-            .probe_id(),
-            reads: vec![],
-            interface: Interface { rmeta: bin_blob },
-            body: Body {
-                members: vec![],
-                spans,
-                debug: vec![],
-            },
-            diagnostics: diag,
-            session: None,
-            debug_roots: vec![dbg_blob],
-        };
-        let evictable_gen = Generation {
-            probe: ProbeSpec {
-                bundle: Digest::hash_bytes(b"b"),
-                host: "h".into(),
-                linker_id: Digest::hash_bytes(b"l"),
-                unit_id: sample_unit("evict", TargetKind::Lib).unit_id(),
-                args: vec![],
-                externs: ExternMap::default(),
-            }
-            .probe_id(),
-            reads: vec![],
-            interface: Interface { rmeta: old_blob },
-            body: Body {
-                members: vec![],
-                spans,
-                debug: vec![],
-            },
-            diagnostics: diag,
-            session: None,
-            debug_roots: vec![],
-        };
-        store.publish_generation(&pinned_gen).unwrap();
-        store.publish_generation(&evictable_gen).unwrap();
+        let oracle = FsOracle::new(RootBindings::new(), &store);
+        assert!(
+            lookup_validated(&store, old_gen.probe, &oracle)
+                .unwrap()
+                .is_some()
+        );
 
-        let report = store.gc(1024, &[]).unwrap();
+        let report = store.gc(48 * 1024).unwrap();
         assert_eq!(report.removed_generations, 1);
-        assert!(store.has_blob(&bin_blob));
-        assert!(store.has_blob(&dbg_blob));
-        assert!(!store.has_blob(&old_blob));
+        assert!(store.has_blob(&old_blob));
+        assert!(!store.has_blob(&new_blob));
+        assert!(
+            lookup_validated(&store, old_gen.probe, &oracle)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            lookup_validated(&store, new_gen.probe, &oracle)
+                .unwrap()
+                .is_none()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -241,15 +335,7 @@ mod tests {
     fn five_concurrent_misses_run_producer_exactly_once() {
         let dir = temp_dir("singleflight");
         let store = Arc::new(CasStore::open(dir.join("store")).unwrap());
-        let probe = ProbeSpec {
-            bundle: Digest::hash_bytes(b"b"),
-            host: "h".into(),
-            linker_id: Digest::hash_bytes(b"l"),
-            unit_id: sample_unit("shared_dep", TargetKind::Lib).unit_id(),
-            args: vec![],
-            externs: ExternMap::default(),
-        }
-        .probe_id();
+        let probe = sample_probe("shared_dep");
 
         let produced = Arc::new(AtomicUsize::new(0));
         let replayed = Arc::new(AtomicUsize::new(0));
@@ -264,27 +350,15 @@ mod tests {
                 thread::spawn(move || {
                     let oracle = FsOracle::new(RootBindings::new(), &store);
                     barrier.wait();
-                    match enter_singleflight(&store, probe, &oracle).unwrap() {
+                    match enter_singleflight_with_remote(&store, probe, &oracle, None).unwrap() {
                         SingleflightOutcome::Produce(guard) => {
                             produced.fetch_add(1, Ordering::SeqCst);
                             thread::sleep(Duration::from_millis(60));
                             let rmeta = store.put_bytes(b"rmeta").unwrap();
-                            let spans = store.put_bytes(b"spans").unwrap();
                             let diag = store.put_bytes(b"").unwrap();
-                            let generation = Generation {
-                                probe,
-                                reads: vec![],
-                                interface: Interface { rmeta },
-                                body: Body {
-                                    members: vec![],
-                                    spans,
-                                    debug: vec![],
-                                },
-                                diagnostics: diag,
-                                session: None,
-                                debug_roots: vec![],
-                            };
-                            store.publish_generation(&generation).unwrap();
+                            store
+                                .publish_generation(&rlib_generation(probe, rmeta, diag))
+                                .unwrap();
                             drop(guard);
                         }
                         SingleflightOutcome::Replayed(valid) => {
@@ -327,7 +401,6 @@ mod tests {
             phase: Phase::Front,
             predicted_bytes: 6 << 30,
             threads: 1,
-            priority: true,
         };
         let test_req = AdmissionRequest {
             unit: test_unit,
@@ -335,11 +408,11 @@ mod tests {
             phase: Phase::Front,
             predicted_bytes: 7 << 30,
             threads: 1,
-            priority: true,
         };
 
         let (lib_guard, dec1) = table.try_admit(&lib_req, &budget).unwrap().unwrap();
         assert_eq!(dec1, AdmissionDecision::Admit);
+        assert_eq!(table.active_leases().unwrap().len(), 1);
         let err = table.try_admit(&test_req, &budget).unwrap().err();
         assert!(matches!(err, Some(AdmissionDecision::Wait(_))));
         drop(lib_guard);
@@ -351,7 +424,9 @@ mod tests {
         let warm_key = RssKey {
             unit: test_unit,
             phase: Phase::Front,
-            warmth: Warmth::Warm { dirty_cgu_bucket: 1 },
+            warmth: Warmth::Warm {
+                dirty_cgu_bucket: 1,
+            },
         };
         let link_key = RssKey {
             unit: lib_unit,
@@ -360,9 +435,9 @@ mod tests {
         };
         rss.record(warm_key, 5_800 << 20).unwrap();
         rss.record(link_key, 1_760 << 20).unwrap();
-        let loaded = rss.load();
-        assert_eq!(loaded.predict(warm_key, 0), 5_800 << 20);
-        assert_eq!(loaded.predict(link_key, 0), 1_760 << 20);
+        assert_eq!(rss.predict(warm_key, 0), 5_800 << 20);
+        assert_eq!(rss.predict(link_key, 0), 1_760 << 20);
+        assert_eq!(rss.entry_count(), 2);
 
         let store = CasStore::open(dir.clone()).unwrap();
         let dg = store.put_bytes(b"dg").unwrap();
@@ -384,60 +459,93 @@ mod tests {
         let dir = temp_dir("session-fork");
         let store = CasStore::open(dir.join("store")).unwrap();
         let unit = sample_unit("demo", TargetKind::Lib).unit_id();
+        let ws = dir.join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/a.rs"), b"a1").unwrap();
+        fs::write(ws.join("src/b.rs"), b"b1").unwrap();
+        fs::write(ws.join("src/c.rs"), b"c2").unwrap();
+        let bindings = RootBindings::new().with_root(Root::Ws, &ws);
+        let recorded = |a: &[u8], b: &[u8], c: &[u8]| -> BTreeMap<RPath, Digest> {
+            [("src/a.rs", a), ("src/b.rs", b), ("src/c.rs", c)]
+                .into_iter()
+                .map(|(rel, bytes)| {
+                    (
+                        RPath::from_utf8(Root::Ws, rel).unwrap(),
+                        Digest::hash_bytes(bytes),
+                    )
+                })
+                .collect()
+        };
 
         let inc_a = dir.join("inc-a");
-        let sess_a1 = inc_a.join("demo-abc123-main").join("s-0000000001-aaaaaaa-final");
-        fs::create_dir_all(&sess_a1).unwrap();
-        fs::write(sess_a1.join("dep-graph.bin"), b"dg-v1").unwrap();
-        fs::write(sess_a1.join("query-cache.bin"), b"qc-v1").unwrap();
-        fs::write(sess_a1.join("work-products.bin"), b"wp-v1").unwrap();
-        fs::write(sess_a1.join("cgu0.o"), b"obj-v1").unwrap();
-        fs::write(inc_a.join("demo-abc123-main").join("s-0000000001-aaaaaaa.lock"), b"").unwrap();
+        let sess_a1 = commit_session(
+            &inc_a,
+            "demo-abc123-main",
+            "s-0000000001-aaaaaaa",
+            &[
+                ("dep-graph.bin", b"dg-v1"),
+                ("query-cache.bin", b"qc-v1"),
+                ("cgu0.o", b"obj-v1"),
+            ],
+        );
+        let sid1 = snapshot_incremental_session_for_dir(
+            &store,
+            &inc_a,
+            "demo",
+            None,
+            unit,
+            recorded(b"a1", b"b0", b"c0"),
+        )
+        .unwrap()
+        .unwrap();
 
-        let fa = RPath::from_utf8(Root::Ws, "src/a.rs").unwrap();
-        let fb = RPath::from_utf8(Root::Ws, "src/b.rs").unwrap();
-        let fc = RPath::from_utf8(Root::Ws, "src/c.rs").unwrap();
-        let files_v1: BTreeMap<_, _> = [
-            (fa.clone(), Digest::hash_bytes(b"a1")),
-            (fb.clone(), Digest::hash_bytes(b"b0")),
-            (fc.clone(), Digest::hash_bytes(b"c0")),
-        ]
-        .into_iter()
-        .collect();
-        let sid1 = snapshot_incremental_session(&store, &inc_a, "demo", unit, files_v1)
-            .unwrap()
-            .unwrap();
-
-        let sess_a2 = inc_a.join("demo-abc123-main").join("s-0000000002-bbbbbbb-final");
-        fs::create_dir_all(&sess_a2).unwrap();
-        fs::write(sess_a2.join("dep-graph.bin"), b"dg-v2").unwrap();
-        fs::write(sess_a2.join("query-cache.bin"), b"qc-v2").unwrap();
-        fs::write(sess_a2.join("work-products.bin"), b"wp-v2").unwrap();
-        fs::write(sess_a2.join("cgu0.o"), b"obj-v2").unwrap();
-        fs::write(inc_a.join("demo-abc123-main").join("s-0000000002-bbbbbbb.lock"), b"").unwrap();
-
-        let files_v2: BTreeMap<_, _> = [
-            (fa.clone(), Digest::hash_bytes(b"a1")),
-            (fb.clone(), Digest::hash_bytes(b"b1")),
-            (fc.clone(), Digest::hash_bytes(b"c1")),
-        ]
-        .into_iter()
-        .collect();
-        let sid2 = snapshot_incremental_session(&store, &inc_a, "demo", unit, files_v2)
-            .unwrap()
-            .unwrap();
+        thread::sleep(Duration::from_millis(30));
+        let sess_a2 = commit_session(
+            &inc_a,
+            "demo-abc123-main",
+            "s-0000000002-bbbbbbb",
+            &[
+                ("dep-graph.bin", b"dg-v2"),
+                ("query-cache.bin", b"qc-v2"),
+                ("cgu0.o", b"obj-v2"),
+            ],
+        );
+        let sid2 = snapshot_incremental_session_for_dir(
+            &store,
+            &inc_a,
+            "demo",
+            None,
+            unit,
+            recorded(b"a1", b"b1", b"c1"),
+        )
+        .unwrap()
+        .unwrap();
         assert_ne!(sid1, sid2);
 
+        thread::sleep(Duration::from_millis(30));
+        let other_unit = sample_unit("other", TargetKind::Lib).unit_id();
+        let inc_other = dir.join("inc-other");
+        commit_session(
+            &inc_other,
+            "other-fff000-main",
+            "s-0000000003-ccccccc",
+            &[("dep-graph.bin", &[0x5A; 16 * 1024])],
+        );
+        let sid_other = snapshot_incremental_session_for_dir(
+            &store,
+            &inc_other,
+            "other",
+            None,
+            other_unit,
+            BTreeMap::new(),
+        )
+        .unwrap()
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(30));
         let inc_b = dir.join("inc-b");
         fs::create_dir_all(&inc_b).unwrap();
-        let current_b: BTreeMap<_, _> = [
-            (fa, Digest::hash_bytes(b"a1")),
-            (fb, Digest::hash_bytes(b"b1")),
-            (fc, Digest::hash_bytes(b"c2")),
-        ]
-        .into_iter()
-        .collect();
-        let hydrated = hydrate_fork_session_with_files(&store, &inc_b, unit, &current_b)
+        let hydrated = hydrate_best_fork_session_cached(&store, &inc_b, unit, &bindings, None)
             .unwrap()
             .unwrap();
         assert_eq!(hydrated, sid2);
@@ -447,20 +555,33 @@ mod tests {
             .join("dep-graph.bin");
         assert_eq!(fs::read(&target_dg).unwrap(), b"dg-v2");
         assert!(
-            hydrate_fork_session_with_files(&store, &inc_b, unit, &current_b)
+            hydrate_best_fork_session_cached(&store, &inc_b, unit, &bindings, None)
                 .unwrap()
                 .is_none()
         );
 
         let held_lock = hstn_sys::FileLock::acquire_exclusive(
-            &inc_a.join("demo-abc123-main").join("s-0000000001-aaaaaaa.lock"),
+            &inc_a
+                .join("demo-abc123-main")
+                .join("s-0000000001-aaaaaaa.lock"),
         )
         .unwrap();
-        assert_eq!(prune_incremental_sessions(&inc_a, "demo", 1), 0);
+        assert_eq!(
+            prune_incremental_crate_dir(&inc_a, "demo-abc123-main", 1),
+            0
+        );
         drop(held_lock);
-        assert_eq!(prune_incremental_sessions(&inc_a, "demo", 1), 1);
+        assert_eq!(
+            prune_incremental_crate_dir(&inc_a, "demo-abc123-main", 1),
+            1
+        );
         assert!(!sess_a1.exists());
         assert!(sess_a2.exists());
+
+        let report = store.gc(8 * 1024).unwrap();
+        assert!(report.removed_sessions >= 1);
+        assert!(store.load_session(sid_other).is_err());
+        assert!(store.load_session(sid2).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -483,6 +604,13 @@ mod tests {
         assert_eq!(tainted, vec![Root::Target]);
         assert!(store.verify_blob(&digest));
 
+        let blob_path = store.blob_path(&digest);
+        hstn_sys::set_owner_writable(&blob_path).unwrap();
+        fs::write(&blob_path, b"truncated").unwrap();
+        assert!(!store.verify_blob(&digest));
+        assert_eq!(store.put_file(&src).unwrap(), digest);
+        assert!(store.verify_blob(&digest));
+
         let dg = store.put_bytes(b"session-dg").unwrap();
         let qc = store.put_bytes(b"session-qc").unwrap();
         let sess = Session {
@@ -493,19 +621,87 @@ mod tests {
         };
         store.publish_session(&sess).unwrap();
         let orphan = store.put_bytes(b"unreferenced-orphan").unwrap();
-        let under_cap = store.gc(1 << 20, &[]).unwrap();
+        let under_cap = store.gc(1 << 20).unwrap();
         assert_eq!(under_cap.removed_sessions, 0);
         assert_eq!(under_cap.removed_blobs, 1);
         assert!(!store.has_blob(&orphan));
         assert!(store.has_blob(&digest));
         assert!(store.has_blob(&dg));
 
-        let over_cap = store.gc(0, &[]).unwrap();
+        let over_cap = store.gc(0).unwrap();
         assert_eq!(over_cap.removed_sessions, 1);
         assert!(!store.has_blob(&digest));
         assert!(!store.has_blob(&dg));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn script_model_round_trips_the_golden_bytes_buildscripts_write() {
+        let entry_golden: &[u8] = include_bytes!("../fixtures/script_entry.json");
+        let result_golden: &[u8] = include_bytes!("../fixtures/script_result.json");
+        let digest = |byte: u8| Digest::from_bytes([byte; 32]);
+
+        let entry = ScriptEntry {
+            files: vec![
+                ("$WS/build.rs".into(), digest(0x44).to_hex()),
+                (
+                    "$WS/assets".into(),
+                    format!("dir:{}", digest(0x55).to_hex()),
+                ),
+                ("$WS/gone".into(), "missing".into()),
+            ],
+            env: vec![
+                ("CC".into(), Some("$WS/bin/cc".into())),
+                ("UNSET_VAR".into(), None),
+            ],
+            scan: Some(digest(0x22)),
+            pinned: vec![("$TARGET".into(), "/abs/target".into())],
+            result: digest(0x11),
+        };
+        let result = ScriptResult {
+            out: vec![
+                ScriptOutput {
+                    rel: "gen/bindings.rs".into(),
+                    blob: digest(0x33),
+                    executable: true,
+                },
+                ScriptOutput {
+                    rel: "empty.stamp".into(),
+                    blob: digest(0x66),
+                    executable: false,
+                },
+            ],
+            stdout: "cargo:rustc-cfg=fast\n".into(),
+            stderr: "warning: \"quoted\"\n".into(),
+        };
+
+        assert_eq!(entry.encode(), entry_golden);
+        assert_eq!(ScriptEntry::parse(entry_golden).unwrap(), entry);
+        assert_eq!(result.encode(), result_golden);
+        assert_eq!(ScriptResult::parse(result_golden).unwrap(), result);
+        assert_eq!(
+            entry.required_blobs(&result),
+            [digest(0x11), digest(0x33), digest(0x66)]
+                .into_iter()
+                .collect()
+        );
+
+        let registry_entry = ScriptEntry {
+            scan: None,
+            ..entry.clone()
+        };
+        assert_eq!(
+            ScriptEntry::parse(&registry_entry.encode()).unwrap(),
+            registry_entry
+        );
+
+        let escaping = String::from_utf8(result_golden.to_vec())
+            .unwrap()
+            .replace("gen/bindings.rs", "../escape.rs");
+        assert!(ScriptResult::parse(escaping.as_bytes()).is_err());
+        assert!(ScriptEntry::parse(result_golden).is_err());
+        assert!(ScriptResult::parse(entry_golden).is_err());
     }
 
     #[test]
@@ -515,102 +711,84 @@ mod tests {
         let unit = sample_unit("demo", TargetKind::Lib).unit_id();
 
         let empty_blob = store.put_bytes(b"").unwrap();
-        let sess_big = store.put_bytes(&vec![0x11; 32 * 1024]).unwrap();
-        let sess_dg = store.put_bytes(b"dg-old").unwrap();
-        let sess_qc = store.put_bytes(b"qc-old").unwrap();
+        let sess_big = Digest::hash_bytes(&[0x11; 32 * 1024]);
         let inc = dir.join("inc");
-        let sdir = inc.join("demo-hash").join("s-0001-aaaa-final");
-        fs::create_dir_all(&sdir).unwrap();
-        fs::write(sdir.join("dep-graph.bin"), b"dg-old").unwrap();
-        fs::write(sdir.join("query-cache.bin"), b"qc-old").unwrap();
-        fs::write(sdir.join("big.o"), vec![0x11; 32 * 1024]).unwrap();
-        fs::write(sdir.join("empty.bin"), b"").unwrap();
-        let sid = snapshot_incremental_session(&store, &inc, "demo", unit, BTreeMap::new())
-            .unwrap()
-            .unwrap();
+        commit_session(
+            &inc,
+            "demo-hash",
+            "s-0001-aaaa",
+            &[
+                ("dep-graph.bin", b"dg-old"),
+                ("query-cache.bin", b"qc-old"),
+                ("big.o", &[0x11; 32 * 1024]),
+                ("empty.bin", b""),
+            ],
+        );
+        let sid =
+            snapshot_incremental_session_for_dir(&store, &inc, "demo", None, unit, BTreeMap::new())
+                .unwrap()
+                .unwrap();
         assert!(store.has_blob(&sess_big));
-        assert!(store.has_blob(&sess_dg));
-        assert!(store.has_blob(&sess_qc));
 
         let bs_big = store.put_bytes(&vec![0x22; 32 * 1024]).unwrap();
-        let bs_res_doc = serde_json::json!({
-            "out": [
-                { "blob": bs_big.to_hex() },
-                { "blob": empty_blob.to_hex() }
-            ]
-        });
-        let bs_res = store
-            .put_bytes(&serde_json::to_vec(&bs_res_doc).unwrap())
-            .unwrap();
-        let bs_key_dir = store.root().join("buildscripts").join("aa").join("key1");
-        fs::create_dir_all(&bs_key_dir).unwrap();
-        let bs_json = bs_key_dir.join("entry.json");
-        fs::write(
-            &bs_json,
-            serde_json::to_vec(&serde_json::json!({ "result": bs_res.to_hex() })).unwrap(),
-        )
-        .unwrap();
+        let bs_result = ScriptResult {
+            out: vec![
+                ScriptOutput {
+                    rel: "generated.rs".into(),
+                    blob: bs_big,
+                    executable: false,
+                },
+                ScriptOutput {
+                    rel: "empty.stamp".into(),
+                    blob: empty_blob,
+                    executable: false,
+                },
+            ],
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        let bs_entry = ScriptEntry {
+            files: vec![],
+            env: vec![],
+            scan: None,
+            pinned: vec![],
+            result: store.put_bytes(&bs_result.encode()).unwrap(),
+        };
+        let bs_key = ScriptKey(Digest::hash_bytes(b"bs-key"));
+        let dangling = ScriptEntry {
+            result: Digest::hash_bytes(b"result-that-was-never-stored"),
+            ..bs_entry.clone()
+        };
+        assert!(store.publish_script_entry(bs_key, &dangling).is_err());
+        let bs_id = store.publish_script_entry(bs_key, &bs_entry).unwrap();
+        assert_eq!(
+            store.load_script_entries(bs_key),
+            vec![(bs_id, bs_entry.clone())]
+        );
+        assert_eq!(store.load_script_result(&bs_entry).unwrap(), bs_result);
 
         let old_gen_blob = store.put_bytes(&vec![0x33; 32 * 1024]).unwrap();
         let old_diag = store.put_bytes(b"old-diag").unwrap();
         let old_gen = Generation {
-            probe: ProbeSpec {
-                bundle: Digest::hash_bytes(b"b"),
-                host: "h".into(),
-                linker_id: Digest::hash_bytes(b"l"),
-                unit_id: sample_unit("old_crate", TargetKind::Lib).unit_id(),
-                args: vec![],
-                externs: ExternMap::default(),
-            }
-            .probe_id(),
-            reads: vec![],
-            interface: Interface { rmeta: old_gen_blob },
-            body: Body {
-                members: vec![ArchiveMember {
-                    name: "libold.rmeta".into(),
-                    digest: old_gen_blob,
-                }],
-                spans: empty_blob,
-                debug: vec![],
-            },
-            diagnostics: old_diag,
             session: Some(sid),
-            debug_roots: vec![],
+            ..rlib_generation(sample_probe("old_crate"), old_gen_blob, old_diag)
         };
         store.publish_generation(&old_gen).unwrap();
 
         thread::sleep(Duration::from_millis(30));
 
         let new_gen_blob = store.put_bytes(&vec![0x44; 8 * 1024]).unwrap();
-        let new_diag = store.put_bytes(b"new-diag").unwrap();
-        let new_gen = Generation {
-            probe: ProbeSpec {
-                bundle: Digest::hash_bytes(b"b"),
-                host: "h".into(),
-                linker_id: Digest::hash_bytes(b"l"),
-                unit_id: sample_unit("new_crate", TargetKind::Lib).unit_id(),
-                args: vec![],
-                externs: ExternMap::default(),
-            }
-            .probe_id(),
-            reads: vec![],
-            interface: Interface { rmeta: new_gen_blob },
-            body: Body {
-                members: vec![ArchiveMember {
-                    name: "libnew.rmeta".into(),
-                    digest: new_gen_blob,
-                }],
-                spans: empty_blob,
-                debug: vec![],
-            },
-            diagnostics: new_diag,
-            session: None,
-            debug_roots: vec![],
-        };
+        let new_gen = rlib_generation(sample_probe("new_crate"), new_gen_blob, empty_blob);
         store.publish_generation(&new_gen).unwrap();
 
+        let roomy = store.gc(1 << 30).unwrap();
+        assert_eq!(roomy.removed_blobs, 0);
+        assert_eq!(roomy.removed_buildscripts, 0);
+        assert!(store.has_blob(&bs_big));
+        assert!(store.has_blob(&bs_entry.result));
+
         let cap = 16 * 1024;
-        let report = store.gc(cap, &[]).unwrap();
+        let report = store.gc(cap).unwrap();
         assert!(
             report.bytes_after <= cap,
             "bytes_after={} exceeded cap={cap}",
@@ -624,7 +802,7 @@ mod tests {
         assert!(!store.has_blob(&old_gen_blob));
         assert!(store.has_blob(&new_gen_blob));
         assert!(store.has_blob(&empty_blob));
-        assert!(!bs_json.exists());
+        assert!(store.load_script_entries(bs_key).is_empty());
         let fork_json = store
             .root()
             .join("sessions")
@@ -641,7 +819,49 @@ mod tests {
     }
 
     #[test]
-    fn digest_cache_invalidates_same_size_and_inode_replacement() {
+    fn gc_keeps_a_replayed_script_entry_over_a_newer_unused_one() {
+        let dir = temp_dir("gc-script-recency");
+        let store = CasStore::open(dir.join("store")).unwrap();
+        let publish = |tag: u8| {
+            let blob = store.put_bytes(&vec![tag; 32 * 1024]).unwrap();
+            let result = ScriptResult {
+                out: vec![ScriptOutput {
+                    rel: "out.bin".into(),
+                    blob,
+                    executable: false,
+                }],
+                stdout: String::new(),
+                stderr: String::new(),
+            };
+            let entry = ScriptEntry {
+                files: vec![],
+                env: vec![],
+                scan: None,
+                pinned: vec![],
+                result: store.put_bytes(&result.encode()).unwrap(),
+            };
+            let key = ScriptKey(Digest::hash_bytes(&[tag]));
+            (key, store.publish_script_entry(key, &entry).unwrap(), blob)
+        };
+
+        let (old_key, old_id, old_blob) = publish(0x01);
+        thread::sleep(Duration::from_millis(30));
+        let (new_key, _, new_blob) = publish(0x02);
+        thread::sleep(Duration::from_millis(30));
+        store.mark_script_used(old_key, old_id).unwrap();
+
+        let report = store.gc(48 * 1024).unwrap();
+        assert_eq!(report.removed_buildscripts, 1);
+        assert!(store.has_blob(&old_blob));
+        assert!(!store.has_blob(&new_blob));
+        assert_eq!(store.load_script_entries(old_key).len(), 1);
+        assert!(store.load_script_entries(new_key).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn digest_cache_returns_the_new_digest_for_an_immediate_same_size_rewrite() {
         let dir = temp_dir("digest-cache");
         let cache = DigestCache::open(&dir.join("store"));
         let target = dir.join("libdep.rlib");
@@ -649,18 +869,18 @@ mod tests {
         let d1 = cache.hash_file(&target).unwrap();
         assert_eq!(d1, Digest::hash_bytes(b"12345678"));
 
-        thread::sleep(Duration::from_millis(25));
         fs::write(&target, b"abcdefgh").unwrap();
         let d2 = cache.hash_file(&target).unwrap();
         assert_eq!(d2, Digest::hash_bytes(b"abcdefgh"));
-        assert_ne!(d1, d2);
 
         let staged = dir.join("libdep.new");
         fs::write(&staged, b"ABCDEFGH").unwrap();
         fs::rename(&staged, &target).unwrap();
         let d3 = cache.hash_file(&target).unwrap();
         assert_eq!(d3, Digest::hash_bytes(b"ABCDEFGH"));
-        assert_ne!(d2, d3);
+
+        cache.seed(&target, d1);
+        assert_eq!(cache.hash_file(&target).unwrap(), d3);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -668,7 +888,6 @@ mod tests {
     #[test]
     fn remote_cas_file_and_http_round_trip_singleflight_and_reject_corruption() {
         use std::collections::HashMap;
-        use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
         use std::sync::Mutex;
 
@@ -680,40 +899,31 @@ mod tests {
         fs::create_dir_all(&file_remote_dir).unwrap();
 
         let blob = store_a.put_bytes(b"remote-rmeta-payload").unwrap();
-        let spans = store_a.put_bytes(b"").unwrap();
-        let diag = store_a.put_bytes(b"{\"stdout\":\"\",\"stderr\":\"\",\"outputs\":[]}").unwrap();
-        let unit = sample_unit("rem_crate", TargetKind::Lib).unit_id();
-        let probe = ProbeSpec {
-            bundle: Digest::hash_bytes(b"bundle"),
-            host: "test-host".into(),
-            linker_id: Digest::hash_bytes(b"no-link"),
-            unit_id: unit,
-            args: vec![ArgToken::literal("--crate-name"), ArgToken::literal("rem_crate")],
-            externs: ExternMap::default(),
-        }
-        .probe_id();
+        let diag = store_a
+            .put_bytes(b"{\"stdout\":\"\",\"stderr\":\"\",\"outputs\":[]}")
+            .unwrap();
+        let probe = sample_probe("rem_crate");
         let generation = Generation {
-            probe,
-            reads: vec![],
-            interface: Interface { rmeta: blob },
-            body: Body {
-                members: vec![ArchiveMember {
-                    name: "librem_crate.rmeta".into(),
-                    digest: blob,
-                }],
-                spans,
-                debug: vec![],
-            },
-            diagnostics: diag,
             session: Some(hstn_core::SessionId(Digest::hash_bytes(b"local-only"))),
-            debug_roots: vec![],
+            ..rlib_generation(probe, blob, diag)
         };
         store_a.publish_generation(&generation).unwrap();
 
         let file_url = format!("file://{}", file_remote_dir.display());
         let file_cfg_rw = RemoteConfig::parse_url(&file_url, true, None).unwrap();
         let file_remote_rw = RemoteCas::new(file_cfg_rw).with_local_home(&dir.join("store-a"));
-        file_remote_rw.push_generation(&store_a, &generation).unwrap();
+        file_remote_rw
+            .push_generation(&store_a, &generation)
+            .unwrap();
+
+        let remote_blob = file_remote_dir.join("v1").join("blobs").join(blob.to_hex());
+        assert_eq!(fs::read(&remote_blob).unwrap(), b"remote-rmeta-payload");
+        hstn_sys::set_owner_writable(&remote_blob).unwrap();
+        fs::write(&remote_blob, b"remote-rmeta").unwrap();
+        file_remote_rw
+            .push_generation(&store_a, &generation)
+            .unwrap();
+        assert_eq!(fs::read(&remote_blob).unwrap(), b"remote-rmeta-payload");
 
         let file_cfg_ro = RemoteConfig::parse_url(&file_url, false, None).unwrap();
         let file_remote_ro = RemoteCas::new(file_cfg_ro).with_local_home(&dir.join("store-b"));
@@ -809,7 +1019,9 @@ mod tests {
                             let val = db_srv.lock().unwrap().get(&path).cloned();
                             match val {
                                 Some(mut bytes) => {
-                                    if corrupt_srv.load(Ordering::Relaxed) && path.contains("/v1/blobs/") {
+                                    if corrupt_srv.load(Ordering::Relaxed)
+                                        && path.contains("/v1/blobs/")
+                                    {
                                         bytes = b"poisoned-remote-bytes".to_vec();
                                     }
                                     let hdr = format!(
@@ -834,15 +1046,13 @@ mod tests {
         });
 
         let http_url = format!("http://{addr}/houston");
-        let cfg_rw =
-            RemoteConfig::parse_url(&http_url, true, Some("secret-tok".into())).unwrap();
+        let cfg_rw = RemoteConfig::parse_url(&http_url, true, token("secret-tok")).unwrap();
         assert!(!format!("{cfg_rw:?}").contains("secret-tok"));
         let remote_rw = RemoteCas::new(cfg_rw).with_local_home(&dir.join("store-a"));
         assert_eq!(remote_rw.probe_health(), RemoteHealth::Reachable);
         remote_rw.push_generation(&store_a, &generation).unwrap();
 
-        let cfg_ro =
-            RemoteConfig::parse_url(&http_url, false, Some("secret-tok".into())).unwrap();
+        let cfg_ro = RemoteConfig::parse_url(&http_url, false, token("secret-tok")).unwrap();
         let remote_ro = RemoteCas::new(cfg_ro).with_local_home(&dir.join("store-c"));
         let oracle_c = FsOracle::new(RootBindings::new(), &store_c);
         match enter_singleflight_with_remote(&store_c, probe, &oracle_c, Some(&remote_ro)).unwrap()
@@ -875,14 +1085,100 @@ mod tests {
 
     #[test]
     fn remote_config_rejects_injection_relative_file_and_untrusted_plaintext_token() {
-        assert!(RemoteConfig::parse_url_with_policy("file://relative/path", false, None, false).is_err());
-        assert!(RemoteConfig::parse_url_with_policy("http://127.0.0.1:8080/a\r\nX: y", false, None, false).is_err());
-        assert!(RemoteConfig::parse_url_with_policy("http://127.0.0.1:8080/a?q=1", false, None, false).is_err());
-        assert!(RemoteConfig::parse_url_with_policy("http://127.0.0.1:8080/../x", false, None, false).is_err());
-        assert!(RemoteConfig::parse_url_with_policy("http://127.0.0.1:8080", false, Some("bad\ntok".into()), false).is_err());
-        assert!(RemoteConfig::parse_url_with_policy("http://cache.example.com:8080", false, Some("tok".into()), false).is_err());
-        assert!(RemoteConfig::parse_url_with_policy("http://cache.example.com:8080", false, Some("tok".into()), true).is_ok());
-        assert!(RemoteConfig::parse_url_with_policy("http://127.0.0.1:8080", false, Some("tok".into()), false).is_ok());
+        let parse = |url: &str, token: Option<BearerToken>, allow_insecure: bool| {
+            RemoteConfig::parse_url_with_policy(url, false, token, allow_insecure)
+        };
+        assert!(parse("file://relative/path", None, false).is_err());
+        assert!(parse("http://127.0.0.1:8080/a\r\nX: y", None, false).is_err());
+        assert!(parse("http://127.0.0.1:8080/a?q=1", None, false).is_err());
+        assert!(parse("http://127.0.0.1:8080/../x", None, false).is_err());
+        assert!(parse("http://[::1", None, false).is_err());
+        assert!(parse("http://[not-an-address]:8080", None, false).is_err());
+        assert!(parse("http://bad_host:8080", None, false).is_err());
+
+        for refused in [
+            "http://cache.example.com:8080",
+            "http://127.cache.example.com:8080",
+            "http://127.0.0.1.example.com",
+            "http://localhost.example.com:8080",
+            "http://10.0.0.7:8080",
+            "http://[2001:db8::1]:8080",
+        ] {
+            let err = parse(refused, token("tok"), false).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{refused}"
+            );
+            assert!(parse(refused, token("tok"), true).is_ok(), "{refused}");
+            assert!(parse(refused, None, false).is_ok(), "{refused}");
+        }
+        for loopback in [
+            "http://127.0.0.1:8080",
+            "http://127.8.9.10",
+            "http://localhost:8080",
+            "http://LOCALHOST",
+            "http://[::1]:8080",
+        ] {
+            let cfg = parse(loopback, token("tok"), false).unwrap();
+            assert!(cfg.has_token(), "{loopback}");
+        }
+
+        let v6 = parse("http://[0:0:0:0:0:0:0:1]:9000/cache", None, false).unwrap();
+        assert_eq!(v6.endpoint.display_sanitized(), "http://[::1]:9000/cache");
+        assert!(matches!(
+            v6.endpoint,
+            RemoteEndpoint::Http { ref host, port: 9000, .. } if host.is_loopback()
+        ));
+    }
+
+    #[test]
+    fn bearer_token_rejects_empty_and_control_characters() {
+        assert!(BearerToken::parse("").is_err());
+        assert!(BearerToken::parse("bad\ntok").is_err());
+        assert!(BearerToken::parse("bad\rtok").is_err());
+        assert!(BearerToken::parse("bad\u{7f}tok").is_err());
+        assert!(BearerToken::parse("bad\u{0}tok").is_err());
+        let secret = BearerToken::parse("warp-secret").unwrap();
+        assert!(!format!("{secret:?}").contains("warp-secret"));
+    }
+
+    #[test]
+    fn probe_index_round_trips_and_merge_caps_at_the_entry_limit() {
+        let digest = |n: u8| Digest::hash_bytes(&[n]);
+        let head = ProbeIndex::from(digest(0));
+        assert_eq!(
+            ProbeIndex::parse(head.encode().as_bytes()),
+            Some(head.clone())
+        );
+        assert_eq!(
+            head.encode(),
+            format!("HSTN-INDEX-1\n{}\n", digest(0).to_hex())
+        );
+
+        let mut older = ProbeIndex::default();
+        for n in (0..40u8).rev() {
+            older = ProbeIndex::from(digest(n)).merge(&older);
+        }
+        assert_eq!(older.entries().len(), 16);
+        assert_eq!(older.entries()[0], digest(0));
+        assert_eq!(older.entries()[15], digest(15));
+
+        let merged = ProbeIndex::from(digest(15)).merge(&older);
+        assert_eq!(merged.entries().len(), 16);
+        assert_eq!(merged.entries()[0], digest(15));
+        assert_eq!(merged.entries()[1], digest(0));
+        assert_eq!(merged.entries()[15], digest(14));
+        assert_eq!(ProbeIndex::parse(merged.encode().as_bytes()), Some(merged));
+
+        assert_eq!(ProbeIndex::parse(b"HSTN-INDEX-0\n"), None);
+        assert_eq!(ProbeIndex::parse(&[0xFF, 0xFE]), None);
+        let oversized = format!("HSTN-INDEX-1\n{}", " \n".repeat(4 * 1024));
+        assert_eq!(ProbeIndex::parse(oversized.as_bytes()), None);
+        assert_eq!(
+            ProbeIndex::parse(b"HSTN-INDEX-1\n"),
+            Some(ProbeIndex::default())
+        );
     }
 
     #[test]
@@ -890,7 +1186,7 @@ mod tests {
         let dir = temp_dir("cas-server");
         let srv = spawn_cas_server(
             CasServerConfig::new("127.0.0.1:0", dir.join("srv-data"))
-                .with_token(Some("warp-secret".into())),
+                .with_token(token("warp-secret")),
         )
         .unwrap();
 
@@ -898,19 +1194,16 @@ mod tests {
         let store_b = CasStore::open(dir.join("home-b")).unwrap();
         let mut blobs = Vec::new();
         for idx in 0..6u8 {
-            blobs.push(store_a.put_bytes(&vec![idx.wrapping_add(1); 16 * 1024]).unwrap());
+            blobs.push(
+                store_a
+                    .put_bytes(&vec![idx.wrapping_add(1); 16 * 1024])
+                    .unwrap(),
+            );
         }
-        let spans = store_a.put_bytes(b"").unwrap();
-        let diag = store_a.put_bytes(b"{\"stdout\":\"\",\"stderr\":\"\",\"outputs\":[]}").unwrap();
-        let probe = ProbeSpec {
-            bundle: Digest::hash_bytes(b"bundle"),
-            host: "test-host".into(),
-            linker_id: Digest::hash_bytes(b"no-link"),
-            unit_id: sample_unit("srv_crate", TargetKind::Lib).unit_id(),
-            args: vec![ArgToken::literal("--crate-name"), ArgToken::literal("srv_crate")],
-            externs: ExternMap::default(),
-        }
-        .probe_id();
+        let diag = store_a
+            .put_bytes(b"{\"stdout\":\"\",\"stderr\":\"\",\"outputs\":[]}")
+            .unwrap();
+        let probe = sample_probe("srv_crate");
         let generation = Generation {
             probe,
             reads: vec![],
@@ -924,8 +1217,6 @@ mod tests {
                         digest: d,
                     })
                     .collect(),
-                spans,
-                debug: vec![],
             },
             diagnostics: diag,
             session: None,
@@ -933,21 +1224,41 @@ mod tests {
         };
         store_a.publish_generation(&generation).unwrap();
 
-        let cfg_rw =
-            RemoteConfig::parse_url(&srv.url(), true, Some("warp-secret".into())).unwrap();
+        let cfg_rw = RemoteConfig::parse_url(&srv.url(), true, token("warp-secret")).unwrap();
         let remote_rw = RemoteCas::new(cfg_rw).with_local_home(&dir.join("home-a"));
         assert_eq!(remote_rw.probe_health(), RemoteHealth::Reachable);
         remote_rw.push_generation(&store_a, &generation).unwrap();
         remote_rw.push_generation(&store_a, &generation).unwrap();
 
-        let script_key = Digest::hash_bytes(b"bs-key-1").to_hex();
-        let script_entry = b"{\"result\":\"dummy\",\"files\":[]}";
+        let script_key = ScriptKey(Digest::hash_bytes(b"bs-key-1"));
+        let script_result = ScriptResult {
+            out: blobs
+                .iter()
+                .enumerate()
+                .map(|(i, &blob)| ScriptOutput {
+                    rel: format!("out/{i}.bin"),
+                    blob,
+                    executable: false,
+                })
+                .collect(),
+            stdout: "cargo:rerun-if-changed=build.rs\n".into(),
+            stderr: String::new(),
+        };
+        let script_entry = ScriptEntry {
+            files: vec![("$WS/build.rs".into(), Digest::hash_bytes(b"build").to_hex())],
+            env: vec![("CC".into(), None)],
+            scan: None,
+            pinned: vec![],
+            result: store_a.put_bytes(&script_result.encode()).unwrap(),
+        };
+        store_a
+            .publish_script_entry(script_key, &script_entry)
+            .unwrap();
         remote_rw
-            .push_script_entry(&store_a, &script_key, script_entry, &blobs)
+            .push_script_entry(&store_a, script_key, &script_entry)
             .unwrap();
 
-        let cfg_ro =
-            RemoteConfig::parse_url(&srv.url(), false, Some("warp-secret".into())).unwrap();
+        let cfg_ro = RemoteConfig::parse_url(&srv.url(), false, token("warp-secret")).unwrap();
         let remote_ro = RemoteCas::new(cfg_ro).with_local_home(&dir.join("home-b"));
         let oracle_b = FsOracle::new(RootBindings::new(), &store_b);
         match enter_singleflight_with_remote(&store_b, probe, &oracle_b, Some(&remote_ro)).unwrap()
@@ -955,15 +1266,27 @@ mod tests {
             SingleflightOutcome::Replayed(valid) => {
                 assert_eq!(valid.generation().probe, probe);
                 for (i, b) in blobs.iter().enumerate() {
-                    assert_eq!(store_b.read_blob(b).unwrap(), vec![(i as u8).wrapping_add(1); 16 * 1024]);
+                    assert_eq!(
+                        store_b.read_blob(b).unwrap(),
+                        vec![(i as u8).wrapping_add(1); 16 * 1024]
+                    );
                 }
             }
             SingleflightOutcome::Produce(_) => panic!("expected hit from built-in CasServer"),
         }
 
-        let candidates = remote_ro.pull_script_candidates(&script_key);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].1, script_entry);
+        assert_eq!(
+            remote_ro.pull_script_candidates(script_key),
+            vec![script_entry.clone()]
+        );
+        assert!(remote_ro.fetch_blobs_into_store(&store_b, &[script_entry.result]));
+        assert_eq!(
+            store_b.load_script_result(&script_entry).unwrap(),
+            script_result
+        );
+        store_b
+            .publish_script_entry(script_key, &script_entry)
+            .unwrap();
 
         let store_c = CasStore::open(dir.join("home-c")).unwrap();
         assert!(remote_ro.fetch_blobs_into_store(&store_c, &blobs));
@@ -971,7 +1294,146 @@ mod tests {
             assert!(store_c.verify_blob(b));
         }
 
-        srv.stop();
+        srv.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cas_server_rejects_before_reading_any_body_byte() {
+        let dir = temp_dir("cas-server-auth-order");
+        let srv = spawn_cas_server(
+            CasServerConfig::new("127.0.0.1:0", dir.join("srv-data"))
+                .with_token(token("warp-secret")),
+        )
+        .unwrap();
+        let blob_hex = Digest::hash_bytes(b"never-sent").to_hex();
+        let huge = 400 * 1024 * 1024;
+
+        let unauthenticated = raw_http(
+            srv.addr(),
+            &format!(
+                "PUT /v1/blobs/{blob_hex} HTTP/1.1\r\nHost: cas\r\nContent-Length: {huge}\r\n\r\n"
+            ),
+        );
+        assert!(
+            unauthenticated.starts_with("HTTP/1.1 401 "),
+            "{unauthenticated}"
+        );
+        assert!(
+            unauthenticated.contains("Connection: close"),
+            "{unauthenticated}"
+        );
+
+        let wrong_method = raw_http(
+            srv.addr(),
+            &format!(
+                "POST /v1/blobs/{blob_hex} HTTP/1.1\r\nHost: cas\r\nAuthorization: Bearer warp-secret\r\nContent-Length: {huge}\r\n\r\n"
+            ),
+        );
+        assert!(wrong_method.starts_with("HTTP/1.1 405 "), "{wrong_method}");
+        assert!(wrong_method.contains("Connection: close"), "{wrong_method}");
+
+        let unknown_route = raw_http(
+            srv.addr(),
+            &format!(
+                "PUT /v1/nowhere/{blob_hex} HTTP/1.1\r\nHost: cas\r\nAuthorization: Bearer warp-secret\r\nContent-Length: {huge}\r\n\r\n"
+            ),
+        );
+        assert!(
+            unknown_route.starts_with("HTTP/1.1 404 "),
+            "{unknown_route}"
+        );
+        assert!(
+            unknown_route.contains("Connection: close"),
+            "{unknown_route}"
+        );
+
+        let mut pipelined = TcpStream::connect(srv.addr()).unwrap();
+        pipelined
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        pipelined
+            .write_all(
+                b"GET /v1/health HTTP/1.1\r\nHost: cas\r\n\r\nGET /v1/health HTTP/1.1\r\nHost: cas\r\nAuthorization: Bearer warp-secret\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut both = String::new();
+        pipelined.read_to_string(&mut both).unwrap();
+        assert!(both.starts_with("HTTP/1.1 401 "), "{both}");
+        assert!(both.contains("Connection: keep-alive"), "{both}");
+        assert!(
+            both.ends_with("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n"),
+            "{both}"
+        );
+
+        assert!(!dir.join("srv-data").join("v1").exists());
+        srv.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cas_server_evicts_a_truncated_blob_on_get_and_accepts_its_replacement() {
+        let dir = temp_dir("cas-server-verify");
+        let srv =
+            spawn_cas_server(CasServerConfig::new("127.0.0.1:0", dir.join("srv-data"))).unwrap();
+        let store = CasStore::open(dir.join("home")).unwrap();
+        let payload = vec![0x5C; 64 * 1024];
+        let blob = store.put_bytes(&payload).unwrap();
+        let diag = store.put_bytes(b"").unwrap();
+        let generation = rlib_generation(sample_probe("verified"), blob, diag);
+        store.publish_generation(&generation).unwrap();
+
+        let remote = RemoteCas::new(RemoteConfig::parse_url(&srv.url(), true, None).unwrap());
+        remote.push_generation(&store, &generation).unwrap();
+
+        let hex = blob.to_hex();
+        let on_disk = dir
+            .join("srv-data")
+            .join("v1")
+            .join("blobs")
+            .join(&hex[..2])
+            .join(&hex);
+        assert_eq!(fs::read(&on_disk).unwrap(), payload);
+        hstn_sys::set_owner_writable(&on_disk).unwrap();
+        fs::write(&on_disk, &payload[..1024]).unwrap();
+
+        let get = format!("GET /v1/blobs/{hex} HTTP/1.1\r\nHost: cas\r\nConnection: close\r\n\r\n");
+        let evicted = raw_http(srv.addr(), &get);
+        assert!(evicted.starts_with("HTTP/1.1 404 "), "{evicted}");
+        assert!(!on_disk.exists());
+
+        let puller = CasStore::open(dir.join("puller")).unwrap();
+        assert!(!remote.fetch_blobs_into_store(&puller, &[blob]));
+
+        remote.push_generation(&store, &generation).unwrap();
+        assert_eq!(fs::read(&on_disk).unwrap(), payload);
+        assert!(remote.fetch_blobs_into_store(&puller, &[blob]));
+        assert_eq!(puller.read_blob(&blob).unwrap(), payload);
+
+        hstn_sys::set_owner_writable(&on_disk).unwrap();
+        fs::write(&on_disk, &payload[..1024]).unwrap();
+        remote.push_generation(&store, &generation).unwrap();
+        assert_eq!(fs::read(&on_disk).unwrap(), payload);
+
+        let head = raw_http(
+            srv.addr(),
+            &format!("HEAD /v1/blobs/{hex} HTTP/1.1\r\nHost: cas\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n"),
+            "{head}"
+        );
+
+        let mismatched = raw_http(
+            srv.addr(),
+            &format!(
+                "PUT /v1/blobs/{hex} HTTP/1.1\r\nHost: cas\r\nContent-Length: 5\r\nConnection: close\r\n\r\nwrong"
+            ),
+        );
+        assert!(mismatched.starts_with("HTTP/1.1 400 "), "{mismatched}");
+        assert_eq!(fs::read(&on_disk).unwrap(), payload);
+
+        srv.stop().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1024,10 +1486,10 @@ mod tests {
         assert_eq!(fast.session_count, 3);
 
         let lease = store.shared_gc_lease().unwrap();
-        assert!(store.try_gc_nonblocking(0, &[]).unwrap().is_none());
+        assert!(store.try_gc_nonblocking(0).unwrap().is_none());
         drop(lease);
 
-        let report = store.try_gc_nonblocking(0, &[]).unwrap().unwrap();
+        let report = store.try_gc_nonblocking(0).unwrap().unwrap();
         assert_eq!(report.bytes_after, 0);
         let after = store.usage_fast().unwrap();
         assert_eq!(after.blob_bytes, 0);
@@ -1043,6 +1505,10 @@ mod tests {
         let store = CasStore::open(dir.join("store")).unwrap();
         let unit = sample_unit("demo", TargetKind::Lib).unit_id();
         let inc = dir.join("inc");
+        let ws = dir.join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/lib.rs"), b"v1").unwrap();
+        let bindings = RootBindings::new().with_root(Root::Ws, &ws);
 
         let lib_dir = inc.join("demo-lib111");
         let test_dir = inc.join("demo-test222");
@@ -1092,14 +1558,13 @@ mod tests {
         let inc_b = dir.join("inc-b");
         let target_dir = inc_b.join("demo-lib111");
         fs::create_dir_all(&target_dir).unwrap();
-        let active_lock = hstn_sys::FileLock::acquire_exclusive(
-            &target_dir.join("s-9999999999-active.lock"),
-        )
-        .unwrap();
+        let active_lock =
+            hstn_sys::FileLock::acquire_exclusive(&target_dir.join("s-9999999999-active.lock"))
+                .unwrap();
         assert!(crate_dir_has_active_lock(&target_dir));
         assert!(has_active_unit_lock(&store, &inc_b, unit));
         assert!(
-            hydrate_fork_session_with_files(&store, &inc_b, unit, &tracked_files)
+            hydrate_best_fork_session_cached(&store, &inc_b, unit, &bindings, None)
                 .unwrap()
                 .is_none()
         );
@@ -1117,10 +1582,9 @@ mod tests {
         );
         drop(active_lock);
         assert!(!has_active_unit_lock(&store, &inc_b, unit));
-        assert!(
-            hydrate_fork_session_with_files(&store, &inc_b, unit, &tracked_files)
-                .unwrap()
-                .is_some()
+        assert_eq!(
+            hydrate_best_fork_session_cached(&store, &inc_b, unit, &bindings, None).unwrap(),
+            Some(sid)
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -1159,12 +1623,17 @@ mod tests {
         assert_eq!(exact, u2);
         assert!(!delta_path.exists());
 
-        let b3 = store.put_bytes(&vec![0x33; 512]).unwrap();
+        store.put_bytes(&vec![0x33; 512]).unwrap();
         assert!(delta_path.is_file());
-        let pad_line = "0 0 0 0 0\n";
-        let mut big_delta = fs::read(&delta_path).unwrap();
+        let recorded = fs::read(&delta_path).unwrap();
+        let mut foreign = recorded.clone();
+        foreign.extend_from_slice(b"0 0 0 0 0\n");
+        fs::write(&delta_path, &foreign).unwrap();
+        assert_eq!(store.estimated_blob_bytes(), None);
+
+        let mut big_delta = recorded;
         while big_delta.len() <= 64 * 1024 {
-            big_delta.extend_from_slice(pad_line.as_bytes());
+            big_delta.extend_from_slice(b"0 0 0 0\n");
         }
         fs::write(&delta_path, &big_delta).unwrap();
         assert_eq!(store.estimated_blob_bytes(), Some(3584));
@@ -1179,8 +1648,7 @@ mod tests {
         fs::write(&stale_stage, b"leftover").unwrap();
         hstn_sys::set_read_only(&stale_stage).unwrap();
 
-        let _ = b3;
-        let report = store.gc(0, &[]).unwrap();
+        let report = store.gc(0).unwrap();
         assert_eq!(report.bytes_after, 0);
         assert!(!stale_stage.exists());
         assert!(!delta_path.exists());
@@ -1222,43 +1690,21 @@ mod tests {
         let store = CasStore::open(dir.join("store")).unwrap();
         let cache = DigestCache::open(store.root());
         let rmeta = store.put_bytes(b"rmeta-cached-payload").unwrap();
-        let spans = store.put_bytes(b"").unwrap();
         let diag = store.put_bytes(b"{}").unwrap();
         cache.seed(&store.blob_path(&rmeta), rmeta);
-        cache.seed(&store.blob_path(&spans), spans);
         cache.seed(&store.blob_path(&diag), diag);
 
         let src_rpath = RPath::from_utf8(Root::Ws, "src/lib.rs").unwrap();
         let src_digest = cache.hash_file(&src_file).unwrap();
         let unit = sample_unit("cached_demo", TargetKind::Lib).unit_id();
-        let probe = ProbeSpec {
-            bundle: Digest::hash_bytes(b"b"),
-            host: "h".into(),
-            linker_id: Digest::hash_bytes(b"l"),
-            unit_id: unit,
-            args: vec![],
-            externs: ExternMap::default(),
-        }
-        .probe_id();
         let generation = Generation {
-            probe,
             reads: vec![Read::File {
                 path: src_rpath.clone(),
                 digest: src_digest,
             }],
-            interface: Interface { rmeta },
-            body: Body {
-                members: vec![ArchiveMember {
-                    name: "lib.rmeta".into(),
-                    digest: rmeta,
-                }],
-                spans,
-                debug: vec![],
-            },
-            diagnostics: diag,
-            session: None,
-            debug_roots: vec![],
+            ..rlib_generation(sample_probe("cached_demo"), rmeta, diag)
         };
+        let probe = generation.probe;
         store.publish_generation(&generation).unwrap();
 
         let bindings = RootBindings::new()
@@ -1267,21 +1713,32 @@ mod tests {
         let oracle = FsOracle::new(bindings.clone(), &store).with_digest_cache(&cache);
         assert!(lookup_validated(&store, probe, &oracle).unwrap().is_some());
 
-        thread::sleep(Duration::from_millis(25));
         let blob_path = store.blob_path(&rmeta);
         hstn_sys::set_owner_writable(&blob_path).unwrap();
-        fs::write(&blob_path, b"corrupted-bytes").unwrap();
+        fs::write(&blob_path, b"corrupted-bytes-here").unwrap();
         assert!(lookup_validated(&store, probe, &oracle).unwrap().is_none());
 
         let inc_a = dir.join("inc-a");
-        let sess_dir = inc_a.join("cached_demo-111").join("s-0001-aaa-final");
-        fs::create_dir_all(&sess_dir).unwrap();
-        fs::write(sess_dir.join("dep-graph.bin"), b"dg-cached").unwrap();
-        fs::write(sess_dir.join("query-cache.bin"), b"qc-cached").unwrap();
+        commit_session(
+            &inc_a,
+            "cached_demo-111",
+            "s-0001-aaa",
+            &[
+                ("dep-graph.bin", b"dg-cached"),
+                ("query-cache.bin", b"qc-cached"),
+            ],
+        );
         let files_map: BTreeMap<_, _> = [(src_rpath, src_digest)].into_iter().collect();
-        let sid = snapshot_incremental_session(&store, &inc_a, "cached_demo", unit, files_map)
-            .unwrap()
-            .unwrap();
+        let sid = snapshot_incremental_session_for_dir(
+            &store,
+            &inc_a,
+            "cached_demo",
+            None,
+            unit,
+            files_map,
+        )
+        .unwrap()
+        .unwrap();
 
         let inc_b = dir.join("inc-b");
         fs::create_dir_all(&inc_b).unwrap();
@@ -1294,13 +1751,113 @@ mod tests {
     }
 
     #[test]
-    fn available_disk_bytes_and_byte_size_parser_work() {
+    fn env_settings_default_when_unset_or_empty_and_reject_everything_else() {
         let dir = temp_dir("disk-parse");
         assert!(hstn_sys::available_disk_bytes(&dir).unwrap() > 0);
         assert_eq!(parse_byte_size("0"), Some(0));
         assert_eq!(parse_byte_size("1G"), Some(1 << 30));
         assert_eq!(parse_byte_size("512MiB"), Some(512 << 20));
         assert_eq!(parse_byte_size("bad"), None);
+
+        let os = |raw: &'static str| Some(OsStr::new(raw));
+        assert_eq!(config::CAP.parse(None).unwrap(), None);
+        assert_eq!(config::CAP.parse(os("")).unwrap(), None);
+        assert_eq!(config::CAP.parse(os("20G")).unwrap(), Some(20 << 30));
+        let cap_err = config::CAP.parse(os("1T")).unwrap_err();
+        assert_eq!(cap_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(cap_err.to_string().contains("HSTN_CAP"), "{cap_err}");
+
+        let disk_err = config::MIN_FREE_DISK.parse(os("lots")).unwrap_err();
+        assert!(
+            disk_err.to_string().contains("HSTN_MIN_FREE_DISK"),
+            "{disk_err}"
+        );
+        assert_eq!(
+            config::MIN_FREE_DISK.parse(os("512M")).unwrap(),
+            Some(512 << 20)
+        );
+
+        assert_eq!(config::MAX_UNIT_SESSIONS.parse(os("5")).unwrap(), Some(5));
+        let sessions_err = config::MAX_UNIT_SESSIONS.parse(os("-1")).unwrap_err();
+        assert!(
+            sessions_err.to_string().contains("HSTN_MAX_UNIT_SESSIONS"),
+            "{sessions_err}"
+        );
+
+        assert_eq!(config::REMOTE_WRITE.parse(os("1")).unwrap(), Some(true));
+        assert_eq!(
+            config::REMOTE_WRITE.parse(os("false")).unwrap(),
+            Some(false)
+        );
+        let write_err = config::REMOTE_WRITE.parse(os("yes")).unwrap_err();
+        assert!(
+            write_err.to_string().contains("HSTN_REMOTE_WRITE"),
+            "{write_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let url_err = config::REMOTE_URL
+                .parse(Some(OsStr::from_bytes(b"http://\xFF")))
+                .unwrap_err();
+            assert!(url_err.to_string().contains("HSTN_REMOTE_URL"), "{url_err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hstn_home_is_always_absolute_and_never_guesses_a_base() {
+        let explicit =
+            config::resolve_home(Some("relative/home".into()), Some("/users/x".into())).unwrap();
+        assert!(explicit.is_absolute());
+        assert!(explicit.ends_with("relative/home"));
+
+        let derived =
+            config::resolve_home(Some(OsString::new()), Some("relative-user".into())).unwrap();
+        assert!(derived.is_absolute());
+        assert!(derived.ends_with("relative-user/.cache/hstn"));
+
+        let missing = config::resolve_home(None, Some(OsString::new())).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        assert!(hstn_home().unwrap().is_absolute());
+    }
+
+    #[test]
+    fn rustc_driver_resolves_the_override_then_the_sibling_and_requires_a_file() {
+        let dir = temp_dir("driver-resolve");
+        let bin = dir.join("bin");
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        let driver_name = format!("hstn-rustc-driver{}", std::env::consts::EXE_SUFFIX);
+        let shim = bin.join("hstn-rustc");
+        let sibling = bin.join(&driver_name);
+        let custom = elsewhere.join("custom-driver");
+
+        let missing = config::select_rustc_driver(None, &shim).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+
+        fs::write(&sibling, b"driver").unwrap();
+        assert_eq!(config::select_rustc_driver(None, &shim).unwrap(), sibling);
+        assert_eq!(
+            config::select_rustc_driver(Some(OsString::new()), &shim).unwrap(),
+            sibling
+        );
+
+        let dangling = config::select_rustc_driver(Some(custom.clone().into()), &shim).unwrap_err();
+        assert_eq!(dangling.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            dangling.to_string().contains("HSTN_RUSTC_DRIVER"),
+            "{dangling}"
+        );
+
+        fs::write(&custom, b"driver").unwrap();
+        assert_eq!(
+            config::select_rustc_driver(Some(custom.clone().into()), &shim).unwrap(),
+            custom
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

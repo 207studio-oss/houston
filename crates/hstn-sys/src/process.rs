@@ -37,10 +37,8 @@ pub fn configure_driver_environment(cmd: &mut Command, sysroot: &Path) -> io::Re
     #[cfg(target_os = "macos")]
     {
         let extra = [sysroot.join("lib")];
-        let joined = prepend_env_search_dirs(
-            std::env::var_os("DYLD_LIBRARY_PATH").as_deref(),
-            &extra,
-        )?;
+        let joined =
+            prepend_env_search_dirs(std::env::var_os("DYLD_LIBRARY_PATH").as_deref(), &extra)?;
         cmd.env("DYLD_LIBRARY_PATH", joined);
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -81,6 +79,7 @@ fn unix_wait_with_maxrss(child: Child) -> io::Result<ChildResult> {
     use std::os::unix::process::ExitStatusExt;
 
     let pid = child.id() as libc::pid_t;
+    let _forwarding = signal_forward::SignalForward::start(pid)?;
     let mut raw_status: libc::c_int = 0;
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     loop {
@@ -104,6 +103,113 @@ fn unix_wait_with_maxrss(child: Child) -> io::Result<ChildResult> {
         status: ExitStatus::from_raw(raw_status),
         max_rss_bytes,
     })
+}
+
+#[cfg(unix)]
+mod signal_forward {
+    use std::io;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    const FORWARDED_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+    const MAX_CHILDREN: usize = 64;
+
+    static CHILDREN: [AtomicI32; MAX_CHILDREN] = [const { AtomicI32::new(0) }; MAX_CHILDREN];
+    static INSTALLED: Mutex<Option<Installed>> = Mutex::new(None);
+
+    struct Installed {
+        waiters: usize,
+        previous: [libc::sigaction; FORWARDED_SIGNALS.len()],
+    }
+
+    pub(super) struct SignalForward {
+        child: &'static AtomicI32,
+    }
+
+    impl SignalForward {
+        pub(super) fn start(pid: libc::pid_t) -> io::Result<Self> {
+            let mut installed = lock_installed();
+            let child = CHILDREN
+                .iter()
+                .find(|slot| {
+                    slot.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                })
+                .ok_or_else(|| io::Error::other("too many concurrently waited children"))?;
+            match installed.as_mut() {
+                Some(state) => state.waiters += 1,
+                None => match install_handlers() {
+                    Ok(previous) => {
+                        *installed = Some(Installed {
+                            waiters: 1,
+                            previous,
+                        });
+                    }
+                    Err(err) => {
+                        child.store(0, Ordering::SeqCst);
+                        return Err(err);
+                    }
+                },
+            }
+            Ok(Self { child })
+        }
+    }
+
+    impl Drop for SignalForward {
+        fn drop(&mut self) {
+            self.child.store(0, Ordering::SeqCst);
+            let mut installed = lock_installed();
+            if let Some(state) = installed.as_mut() {
+                state.waiters -= 1;
+                if state.waiters == 0 {
+                    restore_handlers(&state.previous);
+                    *installed = None;
+                }
+            }
+        }
+    }
+
+    fn lock_installed() -> MutexGuard<'static, Option<Installed>> {
+        INSTALLED.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    extern "C" fn forward_signal(signal: libc::c_int) {
+        for slot in &CHILDREN {
+            let pid = slot.load(Ordering::SeqCst);
+            if pid > 0 {
+                unsafe {
+                    libc::kill(pid, signal);
+                }
+            }
+        }
+    }
+
+    fn install_handlers() -> io::Result<[libc::sigaction; FORWARDED_SIGNALS.len()]> {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = forward_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+        }
+        let mut previous: [libc::sigaction; FORWARDED_SIGNALS.len()] =
+            unsafe { std::mem::zeroed() };
+        for (index, signal) in FORWARDED_SIGNALS.iter().enumerate() {
+            if unsafe { libc::sigaction(*signal, &action, &mut previous[index]) } != 0 {
+                let err = io::Error::last_os_error();
+                restore_handlers(&previous[..index]);
+                return Err(err);
+            }
+        }
+        Ok(previous)
+    }
+
+    fn restore_handlers(previous: &[libc::sigaction]) {
+        for (signal, action) in FORWARDED_SIGNALS.iter().zip(previous) {
+            unsafe {
+                libc::sigaction(*signal, action, std::ptr::null_mut());
+            }
+        }
+    }
 }
 
 #[cfg(windows)]

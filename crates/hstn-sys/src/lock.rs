@@ -28,20 +28,18 @@ impl FileLock {
         Ok(Self { file })
     }
 
-    pub fn try_shared(path: &Path) -> io::Result<Option<Self>> {
-        let file = open_lock_file(path)?;
-        if lock_file(&file, false, true)? {
-            Ok(Some(Self { file }))
+    pub fn is_held_by_other(path: &Path) -> io::Result<bool> {
+        let file = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if lock_file(&file, true, true)? {
+            drop(Self { file });
+            Ok(false)
         } else {
-            Ok(None)
+            Ok(true)
         }
-    }
-
-    pub fn is_held_by_other(path: &Path) -> bool {
-        if !path.exists() {
-            return false;
-        }
-        matches!(Self::try_exclusive(path), Ok(None))
     }
 
     pub fn file(&self) -> &File {

@@ -6,7 +6,6 @@ use crate::model::UnitId;
 #[repr(u8)]
 pub enum Phase {
     Front = 0,
-    Back = 1,
     Link = 2,
 }
 
@@ -54,12 +53,6 @@ impl Budget {
         cap.saturating_sub(self.headroom_bytes)
     }
 
-    pub fn effective_available(&self) -> u64 {
-        self.available_bytes
-            .min(self.effective_limit())
-            .saturating_sub(self.headroom_bytes / 2)
-    }
-
     pub fn is_squeezed(&self) -> bool {
         self.pressure == MemoryPressure::Critical
             || self.available_bytes <= self.headroom_bytes / 2
@@ -93,7 +86,6 @@ pub struct AdmissionRequest {
     pub phase: Phase,
     pub predicted_bytes: u64,
     pub threads: usize,
-    pub priority: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,20 +124,17 @@ pub fn evaluate_admission(
     if active_threads.saturating_add(req_threads) > cpu_slots {
         return AdmissionDecision::Wait(WaitReason::CpuSlotsFull);
     }
-    let reserved: u64 = active.iter().fold(0u64, |acc, l| acc.saturating_add(l.bytes));
+    let reserved: u64 = active
+        .iter()
+        .fold(0u64, |acc, l| acc.saturating_add(l.bytes));
     let sibling_bytes: u64 = active
         .iter()
         .filter(|l| l.package_family == req.package_family && l.unit != req.unit)
         .fold(0u64, |acc, l| acc.saturating_add(l.bytes));
-    if sibling_bytes > 0
-        && sibling_bytes.saturating_add(req.predicted_bytes) > limit
-    {
+    if sibling_bytes > 0 && sibling_bytes.saturating_add(req.predicted_bytes) > limit {
         return AdmissionDecision::Wait(WaitReason::SiblingSerialized);
     }
     if reserved.saturating_add(req.predicted_bytes) > limit {
-        return AdmissionDecision::Wait(WaitReason::MemoryBudget);
-    }
-    if !req.priority && req.predicted_bytes > budget.effective_available() {
         return AdmissionDecision::Wait(WaitReason::MemoryBudget);
     }
     AdmissionDecision::Admit
@@ -176,15 +165,5 @@ impl RssPredictor {
 
     pub fn predict(&self, key: RssKey, default_bytes: u64) -> u64 {
         self.estimates.get(&key).copied().unwrap_or(default_bytes)
-    }
-
-    pub fn dirty_cgu_bucket(dirty_cgus: usize) -> u8 {
-        match dirty_cgus {
-            0 => 0,
-            1..=2 => 1,
-            3..=8 => 2,
-            9..=32 => 3,
-            _ => 4,
-        }
     }
 }

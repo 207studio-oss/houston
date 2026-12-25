@@ -23,7 +23,7 @@ impl DigestCache {
 
     pub fn hash_file(&self, path: &Path) -> io::Result<Digest> {
         let stamp = file_stamp(path)?;
-        if !stamp_cacheable(&stamp) {
+        if !stamp.cacheable {
             return hash_file_streaming(path);
         }
         let slot = self.slot_path(path);
@@ -46,7 +46,7 @@ impl DigestCache {
         let Ok(stamp) = file_stamp(path) else {
             return;
         };
-        if !stamp_cacheable(&stamp) {
+        if !stamp.cacheable {
             return;
         }
         let slot = self.slot_path(path);
@@ -58,7 +58,7 @@ impl DigestCache {
     }
 
     pub fn seed_if_unchanged(&self, path: &Path, before: FileStamp, digest: Digest) {
-        if !stamp_cacheable(&before) {
+        if !before.cacheable {
             return;
         }
         let Ok(after) = file_stamp(path) else {
@@ -79,10 +79,6 @@ impl DigestCache {
         let key = Digest::hash_bytes(&path_to_os_bytes(path)).to_hex();
         self.dir.join(&key[..2]).join(format!("{key}.stamp"))
     }
-}
-
-fn stamp_cacheable(stamp: &FileStamp) -> bool {
-    !stamp.coarse_time && stamp.ctime_ns != 0 && stamp.ino != 0
 }
 
 fn encode_record(stamp: &FileStamp, digest: &Digest) -> [u8; STAMP_RECORD_LEN] {
@@ -113,7 +109,7 @@ fn decode_record(bytes: &[u8]) -> Option<(FileStamp, Digest)> {
             size,
             mtime_ns,
             ctime_ns,
-            coarse_time: false,
+            cacheable: true,
         },
         Digest::from_bytes(digest_bytes),
     ))

@@ -9,8 +9,6 @@ pub enum Root {
     Target = 1,
     CargoHome = 2,
     Sysroot = 3,
-    Sdk = 4,
-    Tmp = 5,
 }
 
 impl Root {
@@ -24,8 +22,6 @@ impl Root {
             1 => Some(Self::Target),
             2 => Some(Self::CargoHome),
             3 => Some(Self::Sysroot),
-            4 => Some(Self::Sdk),
-            5 => Some(Self::Tmp),
             _ => None,
         }
     }
@@ -45,7 +41,9 @@ impl fmt::Display for RPathError {
             RPathError::InteriorNul => f.write_str("relative path contains NUL byte"),
             RPathError::AbsolutePath => f.write_str("expected relative path under symbolic root"),
             RPathError::ParentTraversal => f.write_str("relative path contains parent traversal"),
-            RPathError::EmptyComponent => f.write_str("relative path contains empty or trailing separator"),
+            RPathError::EmptyComponent => {
+                f.write_str("relative path contains empty or trailing separator")
+            }
         }
     }
 }

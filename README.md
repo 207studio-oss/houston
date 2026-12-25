@@ -155,10 +155,10 @@ hstn cargo build                            # drop-in Cargo build with local CAS
 hstn cargo check                            # 1.02× cold, 22.7× across clean targets/worktrees
 hstn cargo --backend=cranelift build        # opt-in Cranelift dev backend (proc-macros stay LLVM)
 hstn status                                 # inspect live store size, blobs, sessions, RSS peaks
-hstn gc --cap 8G                            # enforce strict LRU disk budget across blobs & sessions
+hstn gc --cap 8G                            # evict least-recently-hit entries down to a disk budget
 ```
 
-Full flags and `HSTN_*` environment variables are documented in **[docs/CLI.md](docs/CLI.md)**.
+Full flags and `HSTN_*` environment variables are documented in **[docs/CLI.md](docs/CLI.md)**. Unknown arguments and invalid `HSTN_*` values are errors, never ignored.
 
 ---
 

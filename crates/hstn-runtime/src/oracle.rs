@@ -3,8 +3,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use hstn_core::{CanonicalHasher, Digest, InputOracle, InterfaceId, RPath, Root};
-use hstn_sys::{os_bytes_to_path, path_to_os_bytes};
+use hstn_core::{CanonicalHasher, Digest, InputOracle, RPath, Root};
+use hstn_sys::{os_bytes_to_path, path_to_os_bytes, walk_regular_files};
 
 use crate::digest_cache::DigestCache;
 use crate::store::{CasStore, hash_file_streaming};
@@ -88,8 +88,6 @@ pub struct FsOracle<'a> {
     bindings: RootBindings,
     store: &'a CasStore,
     digest_cache: Option<&'a DigestCache>,
-    env_overrides: Option<BTreeMap<String, Vec<u8>>>,
-    spans_map: BTreeMap<InterfaceId, Digest>,
 }
 
 impl<'a> FsOracle<'a> {
@@ -98,23 +96,11 @@ impl<'a> FsOracle<'a> {
             bindings,
             store,
             digest_cache: None,
-            env_overrides: None,
-            spans_map: BTreeMap::new(),
         }
     }
 
     pub fn with_digest_cache(mut self, cache: &'a DigestCache) -> Self {
         self.digest_cache = Some(cache);
-        self
-    }
-
-    pub fn with_env_overrides(mut self, env: BTreeMap<String, Vec<u8>>) -> Self {
-        self.env_overrides = Some(env);
-        self
-    }
-
-    pub fn with_spans(mut self, interface: InterfaceId, digest: Digest) -> Self {
-        self.spans_map.insert(interface, digest);
         self
     }
 
@@ -139,24 +125,12 @@ impl InputOracle for FsOracle<'_> {
     }
 
     fn env_digest(&self, name: &str) -> Option<Digest> {
-        if let Some(overrides) = &self.env_overrides {
-            return overrides.get(name).map(|v| Digest::hash_bytes(v));
-        }
         let value = std::env::var_os(name)?;
         Some(self.bindings.normalize_env_digest(name, Path::new(&value)))
     }
 
-    fn tree_digest(&self, path: &RPath) -> Option<Digest> {
-        let abs = self.bindings.resolve(path).ok()?;
-        hash_tree(&abs).ok()
-    }
-
     fn root_value_digest(&self, root: Root) -> Option<Digest> {
         self.bindings.root_value_digest(root)
-    }
-
-    fn spans_digest(&self, interface: InterfaceId) -> Option<Digest> {
-        self.spans_map.get(&interface).copied()
     }
 
     fn has_blob(&self, digest: &Digest) -> bool {
@@ -170,8 +144,13 @@ impl InputOracle for FsOracle<'_> {
 }
 
 pub fn hash_tree(root: &Path) -> io::Result<Digest> {
-    let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
-    collect_tree_files(root, Path::new(""), &mut entries)?;
+    let mut entries = walk_regular_files(root, &|_| false)?
+        .into_iter()
+        .map(|abs| {
+            let rel = abs.strip_prefix(root).map_err(io::Error::other)?;
+            Ok((path_to_os_bytes(rel), abs))
+        })
+        .collect::<io::Result<Vec<(Vec<u8>, PathBuf)>>>()?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = CanonicalHasher::new("hstn-tree-1");
     hasher.u64(entries.len() as u64);
@@ -180,36 +159,4 @@ pub fn hash_tree(root: &Path) -> io::Result<Digest> {
         hasher.bytes(&rel_bytes).digest(&file_digest);
     }
     Ok(hasher.finalize())
-}
-
-fn collect_tree_files(
-    base: &Path,
-    rel: &Path,
-    out: &mut Vec<(Vec<u8>, PathBuf)>,
-) -> io::Result<()> {
-    let dir = if rel.as_os_str().is_empty() {
-        base.to_path_buf()
-    } else {
-        base.join(rel)
-    };
-    let mut children: Vec<PathBuf> = fs::read_dir(&dir)?
-        .filter_map(Result::ok)
-        .map(|e| e.file_name().into())
-        .collect();
-    children.sort();
-    for name in children {
-        let child_rel = if rel.as_os_str().is_empty() {
-            name.clone()
-        } else {
-            rel.join(&name)
-        };
-        let child_abs = base.join(&child_rel);
-        let meta = fs::symlink_metadata(&child_abs)?;
-        if meta.is_dir() {
-            collect_tree_files(base, &child_rel, out)?;
-        } else if meta.is_file() {
-            out.push((path_to_os_bytes(&child_rel), child_abs));
-        }
-    }
-    Ok(())
 }

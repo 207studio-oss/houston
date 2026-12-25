@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 use crate::digest::{CanonicalHasher, Digest};
 use crate::path::{ArgToken, RPath, Root};
 
-pub const SCHEMA_VERSION: &str = "hstn-2";
+pub const SCHEMA_VERSION: &str = "hstn-3";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -21,19 +20,6 @@ pub enum TargetKind {
 impl TargetKind {
     pub const fn as_u8(self) -> u8 {
         self as u8
-    }
-
-    pub const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Lib),
-            1 => Some(Self::Bin),
-            2 => Some(Self::Test),
-            3 => Some(Self::Example),
-            4 => Some(Self::Bench),
-            5 => Some(Self::BuildScript),
-            6 => Some(Self::ProcMacro),
-            _ => None,
-        }
     }
 }
 
@@ -53,19 +39,6 @@ impl CrateType {
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
-
-    pub const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Lib),
-            1 => Some(Self::Rlib),
-            2 => Some(Self::Dylib),
-            3 => Some(Self::Cdylib),
-            4 => Some(Self::Staticlib),
-            5 => Some(Self::ProcMacro),
-            6 => Some(Self::Bin),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -79,9 +52,6 @@ pub struct ProbeId(pub Digest);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(pub Digest);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LinkActionId(pub Digest);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnitSpec {
@@ -158,9 +128,7 @@ pub enum Read {
     File { path: RPath, digest: Digest },
     Absent { path: RPath },
     Env { name: String, value: Option<Digest> },
-    Tree { path: RPath, digest: Digest },
     RootValue { root: Root, digest: Digest },
-    Spans { interface: InterfaceId, digest: Digest },
 }
 
 impl Read {
@@ -178,16 +146,8 @@ impl Read {
             Read::Env { name, value } => {
                 hasher.u8(2).str(name).opt_digest(value.as_ref());
             }
-            Read::Tree { path, digest } => {
-                hasher.u8(3);
-                path.hash_into(hasher);
-                hasher.digest(digest);
-            }
             Read::RootValue { root, digest } => {
                 hasher.u8(4).u8(root.as_u8()).digest(digest);
-            }
-            Read::Spans { interface, digest } => {
-                hasher.u8(5).digest(&interface.0).digest(digest);
             }
         }
     }
@@ -196,12 +156,6 @@ impl Read {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Interface {
     pub rmeta: Digest,
-}
-
-impl Interface {
-    pub const fn id(&self) -> InterfaceId {
-        InterfaceId(self.rmeta)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,23 +167,6 @@ pub struct ArchiveMember {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Body {
     pub members: Vec<ArchiveMember>,
-    pub spans: Digest,
-    pub debug: Vec<Digest>,
-}
-
-impl Body {
-    pub fn digest(&self) -> Digest {
-        let mut h = CanonicalHasher::new("hstn-body-v2");
-        h.u64(self.members.len() as u64);
-        for member in &self.members {
-            h.str(&member.name).digest(&member.digest);
-        }
-        h.digest(&self.spans).u64(self.debug.len() as u64);
-        for d in &self.debug {
-            h.digest(d);
-        }
-        h.finalize()
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,102 +212,11 @@ impl Generation {
         h.finalize()
     }
 
-    pub fn required_blobs(&self) -> Vec<Digest> {
-        let mut out = Vec::with_capacity(
-            2 + self.body.members.len() + self.body.debug.len() + self.debug_roots.len(),
-        );
-        out.push(self.interface.rmeta);
-        out.push(self.body.spans);
-        out.push(self.diagnostics);
-        out.extend(self.body.members.iter().map(|m| m.digest));
-        out.extend(self.body.debug.iter().copied());
-        out.extend(self.debug_roots.iter().copied());
-        out
-    }
-
-    pub fn pins_workspace_root(&self) -> bool {
-        self.reads
-            .iter()
-            .any(|r| matches!(r, Read::RootValue { root: Root::Ws, .. }))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinkAction {
-    pub linker_id: Digest,
-    pub args: Vec<ArgToken>,
-    pub own_objects: Vec<Digest>,
-    pub ordered_bodies: Vec<Digest>,
-    pub native_libs: Vec<Digest>,
-}
-
-impl LinkAction {
-    pub fn id(&self) -> LinkActionId {
-        let mut h = CanonicalHasher::new("hstn-link-v2");
-        h.digest(&self.linker_id).u64(self.args.len() as u64);
-        for arg in &self.args {
-            arg.hash_into(&mut h);
-        }
-        h.u64(self.own_objects.len() as u64);
-        for d in &self.own_objects {
-            h.digest(d);
-        }
-        h.u64(self.ordered_bodies.len() as u64);
-        for d in &self.ordered_bodies {
-            h.digest(d);
-        }
-        h.u64(self.native_libs.len() as u64);
-        for d in &self.native_libs {
-            h.digest(d);
-        }
-        LinkActionId(h.finalize())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ViewEntry {
-    pub target_rel: RPath,
-    pub blob: Digest,
-    pub executable: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ViewError {
-    NonTargetRoot(Root),
-    DuplicatePath(RPath),
-}
-
-impl fmt::Display for ViewError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ViewError::NonTargetRoot(r) => write!(f, "view entry must live under Target, got {r:?}"),
-            ViewError::DuplicatePath(p) => write!(f, "duplicate view destination {p:?}"),
-        }
-    }
-}
-
-impl std::error::Error for ViewError {}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct View {
-    entries: Vec<ViewEntry>,
-}
-
-impl View {
-    pub fn new(entries: Vec<ViewEntry>) -> Result<Self, ViewError> {
-        let mut seen = BTreeSet::new();
-        for entry in &entries {
-            if entry.target_rel.root() != Root::Target {
-                return Err(ViewError::NonTargetRoot(entry.target_rel.root()));
-            }
-            if !seen.insert(entry.target_rel.clone()) {
-                return Err(ViewError::DuplicatePath(entry.target_rel.clone()));
-            }
-        }
-        Ok(Self { entries })
-    }
-
-    pub fn entries(&self) -> &[ViewEntry] {
-        &self.entries
+    pub fn required_blobs(&self) -> BTreeSet<Digest> {
+        [self.interface.rmeta, self.diagnostics]
+            .into_iter()
+            .chain(self.body.members.iter().map(|m| m.digest))
+            .chain(self.debug_roots.iter().copied())
+            .collect()
     }
 }

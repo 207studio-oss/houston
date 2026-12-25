@@ -5,52 +5,129 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hstn_core::{
-    Digest, Generation, ProbeId, Root, Session, SessionId, View, decode_generation, decode_session,
-    decode_view, encode_generation, encode_session, encode_view,
+    Digest, Generation, ProbeId, Session, SessionId, decode_generation, decode_session,
+    encode_generation, encode_session,
 };
 use hstn_sys::{
-    FileLock, PlacementKind, install_new_inode_atomic, os_bytes_to_path, remove_read_only_file,
-    set_read_only, try_clone_new_inode, unique_staging_path, write_atomic,
+    FileLock, remove_read_only_file, set_read_only, try_clone_new_inode, unique_staging_path,
+    write_atomic,
 };
 use memchr::memmem;
 use serde_json::{Value, json};
 
-pub const DEFAULT_CAP_BYTES: u64 = 8 << 30;
-pub const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 1 << 30;
+use crate::script::{ScriptEntry, ScriptKey, ScriptResult};
+
 const IO_BUF_BYTES: usize = 256 * 1024;
 const STATS_DELTA_COMPACT_BYTES: u64 = 64 * 1024;
 
-pub fn parse_byte_size(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    let split = s
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(s.len());
-    let num: f64 = s[..split].parse().ok()?;
-    if !num.is_finite() || num < 0.0 {
-        return None;
+pub(crate) struct VerifiedBytes<'a> {
+    digest: Digest,
+    bytes: &'a [u8],
+}
+
+impl<'a> VerifiedBytes<'a> {
+    pub(crate) fn hash(bytes: &'a [u8]) -> Self {
+        Self {
+            digest: Digest::hash_bytes(bytes),
+            bytes,
+        }
     }
-    let mult: u64 = match s[split..].trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1 << 10,
-        "m" | "mb" | "mib" => 1 << 20,
-        "g" | "gb" | "gib" => 1 << 30,
-        _ => return None,
+
+    pub(crate) fn check(expected: &Digest, bytes: &'a [u8]) -> io::Result<Self> {
+        let object = Self::hash(bytes);
+        if object.digest != *expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "digest mismatch: expected {expected}, got {}",
+                    object.digest
+                ),
+            ));
+        }
+        Ok(object)
+    }
+
+    pub(crate) fn digest(&self) -> Digest {
+        self.digest
+    }
+
+    pub(crate) fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub(crate) fn install(&self, dst: &Path) -> io::Result<bool> {
+        if object_is_intact(dst, &self.digest) {
+            return Ok(false);
+        }
+        let parent = dst.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("object path has no parent: {}", dst.display()),
+            )
+        })?;
+        fs::create_dir_all(parent)?;
+        let staged = unique_staging_path(parent);
+        if let Err(err) = fs::write(&staged, self.bytes) {
+            let _ = fs::remove_file(&staged);
+            return Err(err);
+        }
+        replace_with_verified_staged(&staged, dst, &self.digest)
+    }
+}
+
+pub(crate) fn object_is_intact(path: &Path, digest: &Digest) -> bool {
+    hash_file_streaming(path).is_ok_and(|actual| actual == *digest)
+}
+
+pub(crate) fn read_intact_or_evict(path: &Path, digest: &Digest) -> io::Result<Option<Vec<u8>>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
     };
-    Some((num * mult as f64) as u64)
+    if Digest::hash_bytes(&bytes) == *digest {
+        return Ok(Some(bytes));
+    }
+    remove_read_only_file(path)?;
+    Ok(None)
 }
 
-pub fn configured_cap_bytes() -> u64 {
-    std::env::var("HSTN_CAP")
-        .ok()
-        .and_then(|v| parse_byte_size(&v))
-        .unwrap_or(DEFAULT_CAP_BYTES)
+pub(crate) fn intact_len_or_evict(path: &Path, digest: &Digest) -> io::Result<Option<u64>> {
+    let actual = match hash_file_streaming(path) {
+        Ok(actual) => actual,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if actual == *digest {
+        return fs::metadata(path).map(|meta| Some(meta.len()));
+    }
+    remove_read_only_file(path)?;
+    Ok(None)
 }
 
-pub fn configured_min_free_disk_bytes() -> u64 {
-    std::env::var("HSTN_MIN_FREE_DISK")
-        .ok()
-        .and_then(|v| parse_byte_size(&v))
-        .unwrap_or(DEFAULT_MIN_FREE_DISK_BYTES)
+fn replace_with_verified_staged(staged: &Path, dst: &Path, digest: &Digest) -> io::Result<bool> {
+    let placed = set_read_only(staged).and_then(|()| {
+        let _ = remove_read_only_file(dst);
+        fs::rename(staged, dst)
+    });
+    match placed {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            let _ = remove_read_only_file(staged);
+            if object_is_intact(dst, digest) {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn mark_used(path: &Path) -> io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_modified(SystemTime::now())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,7 +136,6 @@ pub struct StoreUsage {
     pub blob_count: usize,
     pub generation_count: usize,
     pub session_count: usize,
-    pub view_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,7 +165,7 @@ impl CasStore {
     pub fn open(root: PathBuf) -> io::Result<Self> {
         let fresh = !root.join("probes").is_dir();
         if fresh {
-            for sub in ["blobs", "generations", "sessions", "views", "leases", "probes"] {
+            for sub in ["blobs", "generations", "sessions", "leases", "probes"] {
                 fs::create_dir_all(root.join(sub))?;
             }
         }
@@ -118,24 +194,16 @@ impl CasStore {
     }
 
     pub fn verify_blob(&self, digest: &Digest) -> bool {
-        hash_file_streaming(&self.blob_path(digest)).is_ok_and(|actual| actual == *digest)
+        object_is_intact(&self.blob_path(digest), digest)
     }
 
     pub fn put_bytes(&self, bytes: &[u8]) -> io::Result<Digest> {
-        let digest = Digest::hash_bytes(bytes);
-        self.install_verified_bytes(&digest, bytes)?;
-        Ok(digest)
+        self.install_verified_bytes(&VerifiedBytes::hash(bytes))
     }
 
     pub fn put_verified_blob_bytes(&self, expected: &Digest, bytes: &[u8]) -> io::Result<()> {
-        let actual = Digest::hash_bytes(bytes);
-        if &actual != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("remote blob digest mismatch: expected {expected}, got {actual}"),
-            ));
-        }
-        self.install_verified_bytes(expected, bytes)
+        self.install_verified_bytes(&VerifiedBytes::check(expected, bytes)?)
+            .map(drop)
     }
 
     pub fn put_bytes_and_scan<T: Copy + Eq>(
@@ -143,52 +211,29 @@ impl CasStore {
         bytes: &[u8],
         needles: &[(T, Vec<u8>)],
     ) -> io::Result<(Digest, Vec<T>)> {
-        let digest = Digest::hash_bytes(bytes);
         let mut matched: Vec<T> = Vec::new();
         for (tag, needle) in needles {
-            if !needle.is_empty()
-                && !matched.contains(tag)
-                && memmem::find(bytes, needle).is_some()
+            if !needle.is_empty() && !matched.contains(tag) && memmem::find(bytes, needle).is_some()
             {
                 matched.push(*tag);
             }
         }
-        self.install_verified_bytes(&digest, bytes)?;
+        let digest = self.install_verified_bytes(&VerifiedBytes::hash(bytes))?;
         Ok((digest, matched))
     }
 
-    fn install_verified_bytes(&self, digest: &Digest, bytes: &[u8]) -> io::Result<()> {
-        let dst = self.blob_path(digest);
-        if dst.is_file() {
-            if self.verify_blob(digest) {
-                return Ok(());
-            }
-            let _ = remove_read_only_file(&dst);
+    fn install_verified_bytes(&self, object: &VerifiedBytes<'_>) -> io::Result<Digest> {
+        let digest = object.digest();
+        if object.install(&self.blob_path(&digest))? {
+            let size = i64::try_from(object.bytes().len()).unwrap_or(i64::MAX);
+            self.append_stats_delta(size, 1, 0, 0);
         }
-        let parent = dst.parent().unwrap_or(&self.root);
-        fs::create_dir_all(parent)?;
-        let staged = unique_staging_path(parent);
-        if let Err(err) = fs::write(&staged, bytes) {
-            let _ = fs::remove_file(&staged);
-            return Err(err);
-        }
-        if let Err(err) = set_read_only(&staged) {
-            let _ = fs::remove_file(&staged);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&staged, &dst) {
-            let _ = remove_read_only_file(&staged);
-            if !self.verify_blob(digest) {
-                return Err(err);
-            }
-            return Ok(());
-        }
-        self.append_stats_delta(i64::try_from(bytes.len()).unwrap_or(i64::MAX), 1, 0, 0, 0);
-        Ok(())
+        Ok(digest)
     }
 
     pub fn put_file(&self, src: &Path) -> io::Result<Digest> {
-        self.put_file_and_scan::<()>(src, &[]).map(|(digest, _)| digest)
+        self.put_file_and_scan::<()>(src, &[])
+            .map(|(digest, _)| digest)
     }
 
     pub fn put_file_and_scan<T: Copy + Eq>(
@@ -199,51 +244,33 @@ impl CasStore {
         let staging_dir = self.root.join("blobs").join(".staging");
         fs::create_dir_all(&staging_dir)?;
         let staged = unique_staging_path(&staging_dir);
-        let (digest, matched, size) = match try_clone_new_inode(src, &staged) {
-            Ok(Some(_)) => {
-                let size = fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
-                match scan_file_streaming(&staged, needles) {
-                    Ok((digest, matched)) => (digest, matched, size),
-                    Err(err) => {
-                        let _ = fs::remove_file(&staged);
-                        return Err(err);
-                    }
-                }
-            }
-            Ok(None) => match copy_and_scan_streaming(src, &staged, needles) {
-                Ok(v) => v,
-                Err(err) => {
-                    let _ = fs::remove_file(&staged);
-                    return Err(err);
-                }
-            },
+        let scanned = match try_clone_new_inode(src, &staged) {
+            Some(_) => scan_file_streaming(&staged, needles)
+                .and_then(|(digest, matched)| Ok((digest, matched, fs::metadata(&staged)?.len()))),
+            None => copy_and_scan_streaming(src, &staged, needles),
+        };
+        let (digest, matched, size) = match scanned {
+            Ok(scanned) => scanned,
             Err(err) => {
                 let _ = fs::remove_file(&staged);
                 return Err(err);
             }
         };
         let dst = self.blob_path(&digest);
-        if dst.is_file() {
-            if self.verify_blob(&digest) {
-                let _ = fs::remove_file(&staged);
-                return Ok((digest, matched));
-            }
-            let _ = remove_read_only_file(&dst);
-        }
-        let parent = dst.parent().unwrap_or(&self.root);
-        fs::create_dir_all(parent)?;
-        if let Err(err) = set_read_only(&staged) {
+        if object_is_intact(&dst, &digest) {
             let _ = fs::remove_file(&staged);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&staged, &dst) {
-            let _ = remove_read_only_file(&staged);
-            if !self.verify_blob(&digest) {
-                return Err(err);
-            }
             return Ok((digest, matched));
         }
-        self.append_stats_delta(i64::try_from(size).unwrap_or(i64::MAX), 1, 0, 0, 0);
+        let placed = fs::create_dir_all(dst.parent().unwrap_or(&self.root))
+            .and_then(|()| replace_with_verified_staged(&staged, &dst, &digest));
+        match placed {
+            Ok(true) => self.append_stats_delta(i64::try_from(size).unwrap_or(i64::MAX), 1, 0, 0),
+            Ok(false) => {}
+            Err(err) => {
+                let _ = fs::remove_file(&staged);
+                return Err(err);
+            }
+        }
         Ok((digest, matched))
     }
 
@@ -274,9 +301,13 @@ impl CasStore {
         let encoded = encode_generation(generation);
         write_atomic(&path, &encoded)?;
         if !existed {
-            self.append_stats_delta(0, 0, 1, 0, 0);
+            self.append_stats_delta(0, 0, 1, 0);
         }
         Ok(input_id)
+    }
+
+    pub(crate) fn mark_generation_used(&self, generation: &Generation) -> io::Result<()> {
+        mark_used(&self.generation_path(generation.probe, generation.input_id()))
     }
 
     pub fn has_probe_dir(&self, probe: ProbeId) -> bool {
@@ -330,15 +361,19 @@ impl CasStore {
         let existed = path.is_file();
         write_atomic(&path, &encode_session(session))?;
         if !existed {
-            self.append_stats_delta(0, 0, 0, 1, 0);
+            self.append_stats_delta(0, 0, 0, 1);
         }
         Ok(id)
+    }
+
+    pub(crate) fn mark_session_used(&self, id: SessionId) -> io::Result<()> {
+        mark_used(&self.session_path(id))
     }
 
     pub(crate) fn remove_session_file(&self, id: SessionId) -> bool {
         let path = self.session_path(id);
         if fs::remove_file(&path).is_ok() {
-            self.append_stats_delta(0, 0, 0, -1, 0);
+            self.append_stats_delta(0, 0, 0, -1);
             true
         } else {
             false
@@ -350,49 +385,37 @@ impl CasStore {
         decode_session(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
-    pub fn save_view(&self, name: &str, view: &View) -> io::Result<PathBuf> {
-        let safe = Digest::hash_bytes(name.as_bytes()).to_hex();
-        let path = self.root.join("views").join(format!("{safe}.view"));
-        let existed = path.is_file();
-        write_atomic(&path, &encode_view(view))?;
-        if !existed {
-            self.append_stats_delta(0, 0, 0, 0, 1);
-        }
-        Ok(path)
-    }
-
-    pub fn load_view(&self, name: &str) -> io::Result<View> {
-        let safe = Digest::hash_bytes(name.as_bytes()).to_hex();
-        let bytes = fs::read(self.root.join("views").join(format!("{safe}.view")))?;
-        decode_view(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-    }
-
-    pub fn materialize_view(
-        &self,
-        target_root: &Path,
-        view: &View,
-    ) -> io::Result<Vec<PlacementKind>> {
-        let mut placements = Vec::with_capacity(view.entries().len());
-        for entry in view.entries() {
-            if entry.target_rel.root() != Root::Target {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "view entry must target Root::Target",
-                ));
-            }
-            let src = self.blob_path(&entry.blob);
-            if !src.is_file() {
+    pub fn publish_script_entry(&self, key: ScriptKey, entry: &ScriptEntry) -> io::Result<Digest> {
+        let result = self.load_script_result(entry)?;
+        for blob in entry.required_blobs(&result) {
+            if !self.has_blob(&blob) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("missing view blob {}", entry.blob),
+                    format!("missing build-script blob {blob}"),
                 ));
             }
-            let rel = os_bytes_to_path(entry.target_rel.rel_bytes())?;
-            let dst = target_root.join(rel);
-            let kind = install_new_inode_atomic(&src, &dst, entry.executable)?;
-            placements.push(kind);
         }
-        Ok(placements)
+        let encoded = entry.encode();
+        let id = Digest::hash_bytes(&encoded);
+        write_atomic(&self.script_entry_path(key, id), &encoded)?;
+        Ok(id)
+    }
+
+    pub fn load_script_entries(&self, key: ScriptKey) -> Vec<(Digest, ScriptEntry)> {
+        let Ok(rd) = fs::read_dir(self.script_key_dir(key)) else {
+            return Vec::new();
+        };
+        rd.filter_map(Result::ok)
+            .filter_map(|file| read_script_entry(&file.path()))
+            .collect()
+    }
+
+    pub fn load_script_result(&self, entry: &ScriptEntry) -> io::Result<ScriptResult> {
+        ScriptResult::parse(&self.read_blob(&entry.result)?)
+    }
+
+    pub fn mark_script_used(&self, key: ScriptKey, entry: Digest) -> io::Result<()> {
+        mark_used(&self.script_entry_path(key, entry))
     }
 
     pub fn usage_fast(&self) -> io::Result<StoreUsage> {
@@ -413,13 +436,11 @@ impl CasStore {
         let blob_bytes = blobs.values().map(|(_, sz)| *sz).sum();
         let generation_count = self.scan_generation_files()?.len();
         let session_count = count_files_with_ext(&self.root.join("sessions"), "sess");
-        let view_count = count_files_with_ext(&self.root.join("views"), "view");
         let usage = StoreUsage {
             blob_bytes,
             blob_count: blobs.len(),
             generation_count,
             session_count,
-            view_count,
         };
         let last_gc = self.read_stats_hint().and_then(|(_, g)| g);
         self.write_stats_hint(usage, last_gc, true);
@@ -448,34 +469,21 @@ impl CasStore {
         Ok(report)
     }
 
-    pub fn gc(&self, cap_bytes: u64, active_roots: &[Digest]) -> io::Result<GcReport> {
+    pub fn gc(&self, cap_bytes: u64) -> io::Result<GcReport> {
         let _lock = FileLock::acquire_exclusive(&self.gc_lock_path())?;
-        self.gc_locked(cap_bytes, active_roots)
+        self.gc_locked(cap_bytes)
     }
 
-    pub fn try_gc_nonblocking(
-        &self,
-        cap_bytes: u64,
-        active_roots: &[Digest],
-    ) -> io::Result<Option<GcReport>> {
+    pub fn try_gc_nonblocking(&self, cap_bytes: u64) -> io::Result<Option<GcReport>> {
         let Some(_lock) = FileLock::try_exclusive(&self.gc_lock_path())? else {
             return Ok(None);
         };
-        self.gc_locked(cap_bytes, active_roots).map(Some)
+        self.gc_locked(cap_bytes).map(Some)
     }
 
-    fn gc_locked(&self, cap_bytes: u64, active_roots: &[Digest]) -> io::Result<GcReport> {
+    fn gc_locked(&self, cap_bytes: u64) -> io::Result<GcReport> {
         let blobs = self.scan_blobs()?;
         let bytes_before: u64 = blobs.values().map(|(_, sz)| *sz).sum();
-
-        let views = self.scan_views();
-        let view_count = views.len();
-        let mut hard_pinned: BTreeSet<Digest> = active_roots.iter().copied().collect();
-        for view in views {
-            for entry in view.entries() {
-                hard_pinned.insert(entry.blob);
-            }
-        }
 
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         enum GcRootKind {
@@ -488,8 +496,7 @@ impl CasStore {
             kind: GcRootKind,
             mtime: SystemTime,
             path: PathBuf,
-            blobs: Vec<Digest>,
-            pinned: bool,
+            blobs: BTreeSet<Digest>,
         }
 
         let mut roots: Vec<GcRoot> = Vec::new();
@@ -504,19 +511,11 @@ impl CasStore {
                 continue;
             };
             live_generations += 1;
-            let is_pinned = generation_is_hard_pinned(&generation, &hard_pinned);
-            let unique_blobs: Vec<Digest> = generation
-                .required_blobs()
-                .into_iter()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
             roots.push(GcRoot {
                 kind: GcRootKind::Generation,
                 mtime,
                 path,
-                blobs: unique_blobs,
-                pinned: is_pinned,
+                blobs: generation.required_blobs(),
             });
         }
 
@@ -528,7 +527,6 @@ impl CasStore {
                 mtime,
                 path,
                 blobs: sess_blobs,
-                pinned: false,
             });
         }
 
@@ -538,16 +536,12 @@ impl CasStore {
                 mtime,
                 path,
                 blobs: bs_blobs,
-                pinned: false,
             });
         }
 
         roots.sort_by_key(|r| (r.mtime, r.kind));
 
         let mut refcounts: BTreeMap<Digest, usize> = BTreeMap::new();
-        for b in &hard_pinned {
-            *refcounts.entry(*b).or_insert(0) += 1;
-        }
         for r in &roots {
             for b in &r.blobs {
                 *refcounts.entry(*b).or_insert(0) += 1;
@@ -572,9 +566,6 @@ impl CasStore {
             for r in &roots {
                 if bytes_after <= target {
                     break;
-                }
-                if r.pinned {
-                    continue;
                 }
                 if fs::remove_file(&r.path).is_err() {
                     continue;
@@ -614,7 +605,6 @@ impl CasStore {
             blob_count: blobs.len().saturating_sub(removed_blobs),
             generation_count: live_generations.saturating_sub(removed_generations),
             session_count: live_sessions.len(),
-            view_count,
         };
         self.write_stats_hint(post_usage, Some(now_s), true);
 
@@ -649,31 +639,26 @@ impl CasStore {
             blob_count: usize::try_from(doc["blob_count"].as_u64()?).ok()?,
             generation_count: usize::try_from(doc["generation_count"].as_u64()?).ok()?,
             session_count: usize::try_from(doc["session_count"].as_u64()?).ok()?,
-            view_count: usize::try_from(doc["view_count"].as_u64()?).ok()?,
         };
         let last_gc = doc["last_gc_unix_s"].as_u64();
         let mut delta_len = 0u64;
         if let Ok(delta_bytes) = fs::read(self.stats_delta_path()) {
             delta_len = delta_bytes.len() as u64;
-            if let Ok(text) = std::str::from_utf8(&delta_bytes) {
-                for line in text.lines() {
-                    let mut parts = line.split_ascii_whitespace();
-                    let (Some(bb), Some(bc), Some(gd), Some(sd), Some(vd), None) = (
-                        parts.next().and_then(|s| s.parse::<i64>().ok()),
-                        parts.next().and_then(|s| s.parse::<i64>().ok()),
-                        parts.next().and_then(|s| s.parse::<i64>().ok()),
-                        parts.next().and_then(|s| s.parse::<i64>().ok()),
-                        parts.next().and_then(|s| s.parse::<i64>().ok()),
-                        parts.next(),
-                    ) else {
-                        continue;
-                    };
-                    usage.blob_bytes = apply_delta_u64(usage.blob_bytes, bb);
-                    usage.blob_count = apply_delta_usize(usage.blob_count, bc);
-                    usage.generation_count = apply_delta_usize(usage.generation_count, gd);
-                    usage.session_count = apply_delta_usize(usage.session_count, sd);
-                    usage.view_count = apply_delta_usize(usage.view_count, vd);
-                }
+            for line in std::str::from_utf8(&delta_bytes).ok()?.lines() {
+                let mut parts = line.split_ascii_whitespace();
+                let (Some(bb), Some(bc), Some(gd), Some(sd), None) = (
+                    parts.next().and_then(|s| s.parse::<i64>().ok()),
+                    parts.next().and_then(|s| s.parse::<i64>().ok()),
+                    parts.next().and_then(|s| s.parse::<i64>().ok()),
+                    parts.next().and_then(|s| s.parse::<i64>().ok()),
+                    parts.next(),
+                ) else {
+                    return None;
+                };
+                usage.blob_bytes = apply_delta_u64(usage.blob_bytes, bb);
+                usage.blob_count = apply_delta_usize(usage.blob_count, bc);
+                usage.generation_count = apply_delta_usize(usage.generation_count, gd);
+                usage.session_count = apply_delta_usize(usage.session_count, sd);
             }
         }
         Some((usage, last_gc, delta_len))
@@ -685,7 +670,6 @@ impl CasStore {
             "blob_count": usage.blob_count,
             "generation_count": usage.generation_count,
             "session_count": usage.session_count,
-            "view_count": usage.view_count,
             "last_gc_unix_s": last_gc_unix_s,
             "exact": exact,
         });
@@ -706,9 +690,8 @@ impl CasStore {
         blob_count: i64,
         gen_delta: i64,
         sess_delta: i64,
-        view_delta: i64,
     ) {
-        let line = format!("{blob_bytes} {blob_count} {gen_delta} {sess_delta} {view_delta}\n");
+        let line = format!("{blob_bytes} {blob_count} {gen_delta} {sess_delta}\n");
         if let Ok(mut f) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -736,7 +719,10 @@ impl CasStore {
 
     pub(crate) fn probe_lock_path(&self, probe: ProbeId) -> PathBuf {
         let hex = probe.0.to_hex();
-        self.root.join("probes").join(&hex[..2]).join(format!("{hex}.lock"))
+        self.root
+            .join("probes")
+            .join(&hex[..2])
+            .join(format!("{hex}.lock"))
     }
 
     fn gc_lock_path(&self) -> PathBuf {
@@ -761,6 +747,16 @@ impl CasStore {
             .join(format!("{hex}.sess"))
     }
 
+    fn script_key_dir(&self, key: ScriptKey) -> PathBuf {
+        let hex = key.0.to_hex();
+        self.root.join("buildscripts").join(&hex[..2]).join(hex)
+    }
+
+    fn script_entry_path(&self, key: ScriptKey, entry: Digest) -> PathBuf {
+        self.script_key_dir(key)
+            .join(format!("{}.json", entry.to_hex()))
+    }
+
     fn scan_blobs(&self) -> io::Result<BTreeMap<Digest, (PathBuf, u64)>> {
         let mut out = BTreeMap::new();
         let dir = self.root.join("blobs");
@@ -771,7 +767,11 @@ impl CasStore {
             if !shard.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            if shard.file_name().to_str().is_some_and(|n| n.starts_with('.')) {
+            if shard
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with('.'))
+            {
                 continue;
             }
             let Ok(files) = fs::read_dir(shard.path()) else {
@@ -825,26 +825,7 @@ impl CasStore {
         Ok(out)
     }
 
-    fn scan_views(&self) -> Vec<View> {
-        let mut out = Vec::new();
-        let Ok(rd) = fs::read_dir(self.root.join("views")) else {
-            return out;
-        };
-        for entry in rd.filter_map(Result::ok) {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("view") {
-                continue;
-            }
-            if let Ok(bytes) = fs::read(&path)
-                && let Ok(view) = decode_view(&bytes)
-            {
-                out.push(view);
-            }
-        }
-        out
-    }
-
-    fn scan_session_entries(&self) -> Vec<(SystemTime, PathBuf, SessionId, Vec<Digest>)> {
+    fn scan_session_entries(&self) -> Vec<(SystemTime, PathBuf, SessionId, BTreeSet<Digest>)> {
         let mut out = Vec::new();
         let dir = self.root.join("sessions");
         let Ok(shards) = fs::read_dir(&dir) else {
@@ -873,13 +854,11 @@ impl CasStore {
                     .metadata()
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
-                let mut set = BTreeSet::new();
-                set.insert(sess.depgraph);
-                set.insert(sess.qcache);
-                for p in &sess.products {
-                    set.insert(*p);
-                }
-                out.push((mtime, path, sess.id(), set.into_iter().collect()));
+                let blobs = [sess.depgraph, sess.qcache]
+                    .into_iter()
+                    .chain(sess.products.iter().copied())
+                    .collect();
+                out.push((mtime, path, sess.id(), blobs));
             }
         }
         out
@@ -918,7 +897,7 @@ impl CasStore {
         }
     }
 
-    fn scan_buildscript_entries(&self) -> Vec<(SystemTime, PathBuf, Vec<Digest>)> {
+    fn scan_buildscript_entries(&self) -> Vec<(SystemTime, PathBuf, BTreeSet<Digest>)> {
         let mut out = Vec::new();
         let dir = self.root.join("buildscripts");
         let Ok(shards) = fs::read_dir(&dir) else {
@@ -929,44 +908,27 @@ impl CasStore {
                 continue;
             };
             for key_dir in keys.filter_map(Result::ok) {
-                let Ok(entries) = fs::read_dir(key_dir.path()) else {
+                let Ok(files) = fs::read_dir(key_dir.path()) else {
                     continue;
                 };
-                for entry in entries.filter_map(Result::ok) {
-                    let path = entry.path();
+                for file in files.filter_map(Result::ok) {
+                    let path = file.path();
                     if path.extension().and_then(|e| e.to_str()) != Some("json") {
                         continue;
                     }
-                    let Ok(bytes) = fs::read(&path) else {
-                        continue;
-                    };
-                    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+                    let live = read_script_entry(&path).and_then(|(_, entry)| {
+                        let result = self.load_script_result(&entry).ok()?;
+                        Some(entry.required_blobs(&result))
+                    });
+                    let Some(blobs) = live else {
                         let _ = fs::remove_file(&path);
                         continue;
                     };
-                    let mtime = entry
+                    let mtime = file
                         .metadata()
                         .and_then(|m| m.modified())
                         .unwrap_or(SystemTime::UNIX_EPOCH);
-                    let mut set = BTreeSet::new();
-                    if let Some(res_hex) = doc["result"].as_str()
-                        && let Ok(res_digest) = Digest::from_hex(res_hex)
-                    {
-                        set.insert(res_digest);
-                        if let Ok(res_bytes) = fs::read(self.blob_path(&res_digest))
-                            && let Ok(res_doc) = serde_json::from_slice::<Value>(&res_bytes)
-                            && let Some(items) = res_doc["out"].as_array()
-                        {
-                            for item in items {
-                                if let Some(bhex) = item["blob"].as_str()
-                                    && let Ok(bd) = Digest::from_hex(bhex)
-                                {
-                                    set.insert(bd);
-                                }
-                            }
-                        }
-                    }
-                    out.push((mtime, path, set.into_iter().collect()));
+                    out.push((mtime, path, blobs));
                 }
             }
         }
@@ -974,18 +936,11 @@ impl CasStore {
     }
 }
 
-fn generation_is_hard_pinned(generation: &Generation, hard_pinned: &BTreeSet<Digest>) -> bool {
-    if hard_pinned.is_empty() {
-        return false;
-    }
-    hard_pinned.contains(&generation.interface.rmeta)
-        || generation
-            .body
-            .members
-            .iter()
-            .any(|m| hard_pinned.contains(&m.digest))
-        || generation.body.debug.iter().any(|d| hard_pinned.contains(d))
-        || generation.debug_roots.iter().any(|d| hard_pinned.contains(d))
+fn read_script_entry(path: &Path) -> Option<(Digest, ScriptEntry)> {
+    let id = Digest::from_hex(path.file_name()?.to_str()?.strip_suffix(".json")?).ok()?;
+    let bytes = fs::read(path).ok()?;
+    let entry = ScriptEntry::parse(VerifiedBytes::check(&id, &bytes).ok()?.bytes()).ok()?;
+    Some((id, entry))
 }
 
 fn apply_delta_u64(base: u64, delta: i64) -> u64 {
@@ -1014,11 +969,7 @@ pub(crate) fn copy_and_scan_streaming<T: Copy + Eq>(
         .filter(|(_, b)| !b.is_empty())
         .map(|(tag, b)| (*tag, memmem::Finder::new(b)))
         .collect();
-    let max_needle = needles
-        .iter()
-        .map(|(_, b)| b.len())
-        .max()
-        .unwrap_or(0);
+    let max_needle = needles.iter().map(|(_, b)| b.len()).max().unwrap_or(0);
     let overlap = max_needle.saturating_sub(1);
 
     let mut reader = File::open(src)?;
@@ -1052,7 +1003,11 @@ pub(crate) fn copy_and_scan_streaming<T: Copy + Eq>(
             carry = keep;
         }
     }
-    Ok((Digest::from_bytes(*hasher.finalize().as_bytes()), matched, written))
+    Ok((
+        Digest::from_bytes(*hasher.finalize().as_bytes()),
+        matched,
+        written,
+    ))
 }
 
 pub fn scan_file_streaming<T: Copy + Eq>(
@@ -1064,11 +1019,7 @@ pub fn scan_file_streaming<T: Copy + Eq>(
         .filter(|(_, b)| !b.is_empty())
         .map(|(tag, b)| (*tag, memmem::Finder::new(b)))
         .collect();
-    let max_needle = needles
-        .iter()
-        .map(|(_, b)| b.len())
-        .max()
-        .unwrap_or(0);
+    let max_needle = needles.iter().map(|(_, b)| b.len()).max().unwrap_or(0);
     let overlap = max_needle.saturating_sub(1);
 
     let mut file = File::open(path)?;

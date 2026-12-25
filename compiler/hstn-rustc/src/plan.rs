@@ -46,7 +46,11 @@ const ROOT_TOKENS: &[(Root, &str, &str)] = &[
     (Root::Target, "$HSTN_ROOT_TARGET", "$HSTN_ROOT_TARGET_ESC"),
     (Root::Ws, "$HSTN_ROOT_WS", "$HSTN_ROOT_WS_ESC"),
     (Root::CargoHome, "$HSTN_ROOT_CARGO", "$HSTN_ROOT_CARGO_ESC"),
-    (Root::Sysroot, "$HSTN_ROOT_SYSROOT", "$HSTN_ROOT_SYSROOT_ESC"),
+    (
+        Root::Sysroot,
+        "$HSTN_ROOT_SYSROOT",
+        "$HSTN_ROOT_SYSROOT_ESC",
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,10 +90,7 @@ pub struct ParsedJob {
 #[derive(Clone, Debug)]
 pub enum CompilePlan {
     Probe,
-    Private {
-        crate_name: String,
-        reason: String,
-    },
+    Private { crate_name: String, reason: String },
     Shareable(Box<ParsedJob>),
 }
 
@@ -133,11 +134,12 @@ pub fn flag_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Option<&
     }
     a.strip_prefix(flag)
         .and_then(|rest| {
-            rest.strip_prefix('=').or(if flag.len() == 2 && flag.starts_with('-') {
-                Some(rest)
-            } else {
-                None
-            })
+            rest.strip_prefix('=')
+                .or(if flag.len() == 2 && flag.starts_with('-') {
+                    Some(rest)
+                } else {
+                    None
+                })
         })
         .filter(|v| !v.is_empty())
 }
@@ -290,7 +292,8 @@ pub fn classify(
                     }
                 }
                 "debuginfo" => {
-                    has_debuginfo = !matches!(val, "" | "0" | "none" | "false" | "n" | "no" | "off");
+                    has_debuginfo =
+                        !matches!(val, "" | "0" | "none" | "false" | "n" | "no" | "off");
                 }
                 "split-debuginfo" => {
                     uses_split_debuginfo = !matches!(val, "" | "off");
@@ -360,7 +363,8 @@ pub fn classify(
     let resolved_explicit = explicit_output.as_ref().map(|o| absolutize(&cwd, o));
     let resolved_incremental = incremental_dir.as_ref().map(|d| absolutize(&cwd, d));
 
-    let target_root = find_target_root(&resolved_out_dir).unwrap_or_else(|| resolved_out_dir.clone());
+    let target_root =
+        find_target_root(&resolved_out_dir).unwrap_or_else(|| resolved_out_dir.clone());
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| {
@@ -381,8 +385,8 @@ pub fn classify(
     }
 
     let primary_input = absolutize(&cwd, &input_paths[0]);
-    let is_workspace_crate = path_to_rpath(&primary_input, &bindings)
-        .is_some_and(|rp| rp.root() == Root::Ws);
+    let is_workspace_crate =
+        path_to_rpath(&primary_input, &bindings).is_some_and(|rp| rp.root() == Root::Ws);
 
     let mut demanded: BTreeSet<CrateType> = BTreeSet::new();
     for ct in &crate_types {
@@ -460,7 +464,9 @@ pub fn classify(
 
     let emit_class = if !emit_kinds.is_empty()
         && emit_kinds.iter().any(|e| e == "metadata")
-        && emit_kinds.iter().all(|e| e == "metadata" || e == "dep-info")
+        && emit_kinds
+            .iter()
+            .all(|e| e == "metadata" || e == "dep-info")
         && !is_build_script
         && !is_proc_macro
         && resolved_explicit.is_none()
@@ -817,10 +823,7 @@ fn compute_linker_id(ctx: &LinkInputContext<'_>) -> Result<Digest, &'static str>
                 ObjectFormat::Coff => {
                     let tool = if ctx.target_triple.contains("gnu") {
                         "gcc.exe"
-                    } else if ctx
-                        .linker_flavor
-                        .is_some_and(|f| f.contains("lld"))
-                    {
+                    } else if ctx.linker_flavor.is_some_and(|f| f.contains("lld")) {
                         "lld-link.exe"
                     } else {
                         "link.exe"
@@ -937,17 +940,11 @@ fn compute_linker_id(ctx: &LinkInputContext<'_>) -> Result<Digest, &'static str>
 }
 
 pub fn path_to_rpath(abs: &Path, bindings: &RootBindings) -> Option<RPath> {
-    let mut candidates: Vec<(usize, Root, &Path)> = [
-        Root::Target,
-        Root::Ws,
-        Root::CargoHome,
-        Root::Sysroot,
-        Root::Sdk,
-        Root::Tmp,
-    ]
-    .into_iter()
-    .filter_map(|r| bindings.get(r).map(|p| (p.as_os_str().len(), r, p)))
-    .collect();
+    let mut candidates: Vec<(usize, Root, &Path)> =
+        [Root::Target, Root::Ws, Root::CargoHome, Root::Sysroot]
+            .into_iter()
+            .filter_map(|r| bindings.get(r).map(|p| (p.as_os_str().len(), r, p)))
+            .collect();
     candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
 
     let norm = clean_lexically(abs);
@@ -961,7 +958,8 @@ pub fn path_to_rpath(abs: &Path, bindings: &RootBindings) -> Option<RPath> {
         }
     }
     for (_, root, base) in candidates {
-        let c_abs = canon_abs.get_or_insert_with(|| fs::canonicalize(abs).unwrap_or_else(|_| norm.clone()));
+        let c_abs =
+            canon_abs.get_or_insert_with(|| fs::canonicalize(abs).unwrap_or_else(|_| norm.clone()));
         if let Ok(c_base) = fs::canonicalize(base)
             && let Ok(rel) = c_abs.strip_prefix(&c_base)
             && let Ok(rp) = RPath::new(root, path_to_os_bytes(rel))
@@ -1060,11 +1058,7 @@ pub fn replace_roots_with_tokens(
     out
 }
 
-pub fn restore_root_tokens(
-    text: &str,
-    bindings: &RootBindings,
-    extra_filename: &str,
-) -> String {
+pub fn restore_root_tokens(text: &str, bindings: &RootBindings, extra_filename: &str) -> String {
     let mut out = text.to_string();
     for &(r, tok, esc_tok) in ROOT_TOKENS {
         if let Some(clean) = bindings.get(r).and_then(clean_root_for_restore) {
@@ -1089,11 +1083,7 @@ pub fn prepare_compile_args(
     while i < args.len() {
         let a = args[i].as_str();
         if job.incremental_dir.is_some() {
-            if a == "-C"
-                && args
-                    .get(i + 1)
-                    .is_some_and(|v| v.starts_with("metadata="))
-            {
+            if a == "-C" && args.get(i + 1).is_some_and(|v| v.starts_with("metadata=")) {
                 out.push("-C".to_string());
                 out.push(format!("metadata={unit_meta}"));
                 replaced_meta = true;
@@ -1411,7 +1401,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(25));
         fs::write(&l1, b"linker-v1-modified").unwrap();
         let id1_mod = compute_linker_id(&ctx1).unwrap();
-        assert_ne!(id1, id1_mod, "in-place linker replacement must change linker_id");
+        assert_ne!(
+            id1, id1_mod,
+            "in-place linker replacement must change linker_id"
+        );
 
         let bundle_ctx = LinkInputContext {
             is_linked: false,
@@ -1423,7 +1416,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(25));
         fs::write(&archive, b"archive-v2").unwrap();
         let b2 = compute_linker_id(&bundle_ctx).unwrap();
-        assert_ne!(b1, b2, "mutated native static archive must change linker_id");
+        assert_ne!(
+            b1, b2,
+            "mutated native static archive must change linker_id"
+        );
 
         let unresolved_ctx = LinkInputContext {
             explicit_linker: Some("nonexistent-linker-xyz"),
@@ -1481,7 +1477,11 @@ mod tests {
             if host_profile().object_format == ObjectFormat::Elf {
                 assert_eq!(job.debug_sharing, DebugSharing::RemappedElf);
                 let prepared = prepare_compile_args(&link_args, &job, "/hstn-root-ws", 1);
-                assert!(prepared.iter().any(|a| a == "--remap-path-scope=debuginfo,object"));
+                assert!(
+                    prepared
+                        .iter()
+                        .any(|a| a == "--remap-path-scope=debuginfo,object")
+                );
             } else {
                 assert_eq!(job.debug_sharing, DebugSharing::PinTarget);
             }

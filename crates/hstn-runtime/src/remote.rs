@@ -1,8 +1,7 @@
-use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -13,14 +12,12 @@ use hstn_core::{
 };
 use hstn_sys::{FileLock, write_atomic};
 
-use crate::store::CasStore;
+use crate::config::{REMOTE_ALLOW_INSECURE_TOKEN, REMOTE_TOKEN, REMOTE_URL, REMOTE_WRITE};
+use crate::protocol::{BearerToken, MAX_BLOB_BYTES, MAX_HEADER_BYTES, MAX_INDEX_BYTES, ProbeIndex};
+use crate::script::{ScriptEntry, ScriptKey};
+use crate::store::{CasStore, VerifiedBytes, object_is_intact};
 
-const INDEX_HEADER: &str = "HSTN-INDEX-1";
-const MAX_INDEX_ENTRIES: usize = 16;
-const MAX_INDEX_BYTES: usize = 4 * 1024;
-const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_GEN_BYTES: usize = 8 * 1024 * 1024;
-const MAX_BLOB_BYTES: usize = 512 * 1024 * 1024;
 const MAX_GENERATION_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 const MAX_CANDIDATE_ATTEMPTS: usize = 4;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
@@ -29,10 +26,66 @@ const COOLDOWN_WINDOW: Duration = Duration::from_secs(15);
 const PARALLEL_FETCH_WORKERS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteHost {
+    Ip(IpAddr),
+    Dns(String),
+}
+
+impl RemoteHost {
+    fn parse_bracketed(raw: &str) -> io::Result<Self> {
+        raw.parse::<Ipv6Addr>()
+            .map(|ip| Self::Ip(IpAddr::V6(ip)))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid IPv6 host"))
+    }
+
+    fn parse_bare(raw: &str) -> io::Result<Self> {
+        if let Ok(ip) = raw.parse::<Ipv4Addr>() {
+            return Ok(Self::Ip(IpAddr::V4(ip)));
+        }
+        let valid_dns = !raw.is_empty()
+            && raw.len() <= 253
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+        if !valid_dns {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid host characters",
+            ));
+        }
+        Ok(Self::Dns(raw.to_string()))
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        match self {
+            Self::Ip(ip) => ip.is_loopback(),
+            Self::Dns(name) => name.eq_ignore_ascii_case("localhost"),
+        }
+    }
+
+    fn socket_addrs(&self, port: u16) -> io::Result<Vec<SocketAddr>> {
+        match self {
+            Self::Ip(ip) => Ok(vec![SocketAddr::new(*ip, port)]),
+            Self::Dns(name) => Ok((name.as_str(), port).to_socket_addrs()?.collect()),
+        }
+    }
+}
+
+impl fmt::Display for RemoteHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(IpAddr::V6(ip)) => write!(f, "[{ip}]"),
+            Self::Ip(IpAddr::V4(ip)) => write!(f, "{ip}"),
+            Self::Dns(name) => f.write_str(name),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteEndpoint {
     File(PathBuf),
     Http {
-        host: String,
+        host: RemoteHost,
         port: u16,
         prefix: String,
     },
@@ -59,7 +112,7 @@ pub struct RemoteConfig {
     pub writable: bool,
     pub connect_timeout: Duration,
     pub overall_timeout: Duration,
-    token: Option<String>,
+    token: Option<BearerToken>,
 }
 
 impl fmt::Debug for RemoteConfig {
@@ -75,30 +128,18 @@ impl fmt::Debug for RemoteConfig {
 }
 
 impl RemoteConfig {
-    pub fn parse_url(raw: &str, writable: bool, token: Option<String>) -> io::Result<Self> {
-        let allow_insecure_token = std::env::var("HSTN_REMOTE_ALLOW_INSECURE_TOKEN")
-            .is_ok_and(|v| v == "1" || v == "true");
+    pub fn parse_url(raw: &str, writable: bool, token: Option<BearerToken>) -> io::Result<Self> {
+        let allow_insecure_token = REMOTE_ALLOW_INSECURE_TOKEN.read()?.unwrap_or(false);
         Self::parse_url_with_policy(raw, writable, token, allow_insecure_token)
     }
 
     pub fn parse_url_with_policy(
         raw: &str,
         writable: bool,
-        token: Option<String>,
+        token: Option<BearerToken>,
         allow_insecure_token: bool,
     ) -> io::Result<Self> {
         let trimmed = raw.trim();
-        let clean_token = match token {
-            Some(t) if t.is_empty() => None,
-            Some(t) if t.bytes().any(|b| b == b'\r' || b == b'\n' || b < 0x20 || b == 0x7f) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "remote token contains control characters",
-                ));
-            }
-            Some(t) => Some(t),
-            None => None,
-        };
 
         let endpoint = if let Some(rest) = trimmed.strip_prefix("file://") {
             let normalized = if hstn_sys::host_profile().os == "windows"
@@ -134,16 +175,10 @@ impl RemoteConfig {
                 let (h, after) = bracketed.split_once(']').ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "unclosed IPv6 host")
                 })?;
-                if !is_valid_ipv6_host(h) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "invalid IPv6 host characters",
-                    ));
-                }
                 let p = if let Some(p_str) = after.strip_prefix(':') {
-                    p_str.parse::<u16>().map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "invalid port")
-                    })?
+                    p_str
+                        .parse::<u16>()
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid port"))?
                 } else if after.is_empty() {
                     80
                 } else {
@@ -152,30 +187,15 @@ impl RemoteConfig {
                         "invalid IPv6 authority",
                     ));
                 };
-                (h.to_string(), p)
+                (RemoteHost::parse_bracketed(h)?, p)
             } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-                let p = p_str.parse::<u16>().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "invalid port")
-                })?;
-                if !is_valid_dns_or_ipv4_host(h) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "invalid host characters",
-                    ));
-                }
-                (h.to_string(), p)
+                let p = p_str
+                    .parse::<u16>()
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid port"))?;
+                (RemoteHost::parse_bare(h)?, p)
             } else {
-                if !is_valid_dns_or_ipv4_host(authority) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "invalid host characters",
-                    ));
-                }
-                (authority.to_string(), 80)
+                (RemoteHost::parse_bare(authority)?, 80)
             };
-            if host.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty host"));
-            }
             let prefix = prefix_raw.trim_matches('/').to_string();
             if !is_valid_http_prefix(&prefix) {
                 return Err(io::Error::new(
@@ -183,7 +203,7 @@ impl RemoteConfig {
                     "invalid HTTP path prefix",
                 ));
             }
-            if clean_token.is_some() && !is_loopback_host(&host) && !allow_insecure_token {
+            if token.is_some() && !host.is_loopback() && !allow_insecure_token {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "refusing bearer token over non-loopback plaintext HTTP without HSTN_REMOTE_ALLOW_INSECURE_TOKEN=1",
@@ -202,18 +222,20 @@ impl RemoteConfig {
             writable,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             overall_timeout: DEFAULT_OVERALL_TIMEOUT,
-            token: clean_token,
+            token,
         })
     }
 
-    pub fn from_env() -> Option<io::Result<Self>> {
-        let url = std::env::var("HSTN_REMOTE_URL").ok()?;
-        if url.trim().is_empty() {
-            return None;
-        }
-        let writable = std::env::var("HSTN_REMOTE_WRITE").is_ok_and(|v| v == "1" || v == "true");
-        let token = std::env::var("HSTN_REMOTE_TOKEN").ok();
-        Some(Self::parse_url(&url, writable, token))
+    pub fn from_env() -> io::Result<Option<Self>> {
+        let Some(url) = REMOTE_URL.read()? else {
+            return Ok(None);
+        };
+        let writable = REMOTE_WRITE.read()?.unwrap_or(false);
+        let token = REMOTE_TOKEN
+            .read()?
+            .map(|raw| BearerToken::parse(&raw))
+            .transpose()?;
+        Self::parse_url(&url, writable, token).map(Some)
     }
 
     pub fn has_token(&self) -> bool {
@@ -243,7 +265,8 @@ impl RemoteCas {
     }
 
     pub fn with_local_home(mut self, local_home: &Path) -> Self {
-        let ep_id = Digest::hash_bytes(self.config.endpoint.display_sanitized().as_bytes()).to_hex();
+        let ep_id =
+            Digest::hash_bytes(self.config.endpoint.display_sanitized().as_bytes()).to_hex();
         self.cooldown_file = Some(
             local_home
                 .join("leases")
@@ -252,11 +275,8 @@ impl RemoteCas {
         self
     }
 
-    pub fn from_env(local_home: &Path) -> Option<Self> {
-        match RemoteConfig::from_env()? {
-            Ok(cfg) => Some(Self::new(cfg).with_local_home(local_home)),
-            Err(_) => None,
-        }
+    pub fn from_env(local_home: &Path) -> io::Result<Option<Self>> {
+        Ok(RemoteConfig::from_env()?.map(|cfg| Self::new(cfg).with_local_home(local_home)))
     }
 
     pub fn config(&self) -> &RemoteConfig {
@@ -344,8 +364,8 @@ impl RemoteCas {
                 return None;
             }
         };
-        let candidates = parse_index(&index_bytes);
-        for gen_digest in candidates.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
+        let candidates = ProbeIndex::parse(&index_bytes).unwrap_or_default();
+        for &gen_digest in candidates.entries().iter().take(MAX_CANDIDATE_ATTEMPTS) {
             if Instant::now() >= deadline {
                 return None;
             }
@@ -380,12 +400,7 @@ impl RemoteCas {
             let Ok(_gc) = store.shared_gc_lease() else {
                 return None;
             };
-            let required: Vec<Digest> = generation
-                .required_blobs()
-                .into_iter()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
+            let required: Vec<Digest> = generation.required_blobs().into_iter().collect();
             match self.fetch_blobs_into_store_inner(store, &required, &mut session, deadline) {
                 Ok(true) => {}
                 Ok(false) => continue,
@@ -405,11 +420,12 @@ impl RemoteCas {
         None
     }
 
-    pub fn pull_script_candidates(&self, key_hex: &str) -> Vec<(Digest, Vec<u8>)> {
+    pub fn pull_script_candidates(&self, key: ScriptKey) -> Vec<ScriptEntry> {
         if self.is_in_cooldown() {
             return Vec::new();
         }
         let deadline = Instant::now() + self.config.overall_timeout;
+        let key_hex = key.0.to_hex();
         let mut session = self.open_session();
         let index_bytes = match self.get_object_with(
             &mut session,
@@ -431,10 +447,8 @@ impl RemoteCas {
             }
         };
         let mut out = Vec::new();
-        for entry_digest in parse_index(&index_bytes)
-            .into_iter()
-            .take(MAX_CANDIDATE_ATTEMPTS)
-        {
+        let candidates = ProbeIndex::parse(&index_bytes).unwrap_or_default();
+        for &entry_digest in candidates.entries().iter().take(MAX_CANDIDATE_ATTEMPTS) {
             if Instant::now() >= deadline {
                 break;
             }
@@ -445,10 +459,14 @@ impl RemoteCas {
                 MAX_GEN_BYTES,
                 deadline,
             ) {
-                Ok(Some(b)) if Digest::hash_bytes(&b) == entry_digest => {
-                    out.push((entry_digest, b));
+                Ok(Some(b)) => {
+                    if let Ok(object) = VerifiedBytes::check(&entry_digest, &b)
+                        && let Ok(entry) = ScriptEntry::parse(object.bytes())
+                    {
+                        out.push(entry);
+                    }
                 }
-                Ok(_) => continue,
+                Ok(None) => continue,
                 Err(_) => {
                     self.mark_cooldown();
                     break;
@@ -570,7 +588,8 @@ impl RemoteCas {
                             deadline,
                         ) {
                             Ok(Some(bytes)) => {
-                                let new_total = total_bytes.fetch_add(bytes.len(), Ordering::Relaxed)
+                                let new_total = total_bytes
+                                    .fetch_add(bytes.len(), Ordering::Relaxed)
                                     + bytes.len();
                                 if new_total > MAX_GENERATION_TOTAL_BYTES
                                     || store.put_verified_blob_bytes(&digest, &bytes).is_err()
@@ -611,11 +630,7 @@ impl RemoteCas {
         portable.session = None;
         let mut session = self.open_session();
 
-        let mut uploaded: BTreeSet<Digest> = BTreeSet::new();
         for blob in portable.required_blobs() {
-            if !uploaded.insert(blob) {
-                continue;
-            }
             if let Err(err) = self.push_blob_if_missing(&mut session, store, blob, deadline) {
                 self.mark_cooldown();
                 return Err(err);
@@ -623,20 +638,23 @@ impl RemoteCas {
         }
 
         let encoded = encode_generation(&portable);
-        let gen_digest = Digest::hash_bytes(&encoded);
+        let object = VerifiedBytes::hash(&encoded);
+        let gen_digest = object.digest();
         let probe_hex = portable.probe.0.to_hex();
         let gen_hex = gen_digest.to_hex();
         if let Err(err) = self.put_object_with(
             &mut session,
             &format!("v1/probes/{probe_hex}/{gen_hex}"),
-            &encoded,
+            &RemoteWrite::Verified(object),
             deadline,
         ) {
             self.mark_cooldown();
             return Err(err);
         }
 
-        if let Err(err) = self.update_named_index(&mut session, "probes", &probe_hex, gen_digest, deadline) {
+        if let Err(err) =
+            self.update_named_index(&mut session, "probes", &probe_hex, gen_digest, deadline)
+        {
             self.mark_cooldown();
             return Err(err);
         }
@@ -647,40 +665,41 @@ impl RemoteCas {
     pub fn push_script_entry(
         &self,
         store: &CasStore,
-        key_hex: &str,
-        entry_bytes: &[u8],
-        required_blobs: &[Digest],
+        key: ScriptKey,
+        entry: &ScriptEntry,
     ) -> io::Result<()> {
         if !self.config.writable || self.is_in_cooldown() {
             return Ok(());
         }
+        let result = store.load_script_result(entry)?;
         let deadline = Instant::now() + self.config.overall_timeout;
+        let key_hex = key.0.to_hex();
         let mut session = self.open_session();
 
-        let mut uploaded: BTreeSet<Digest> = BTreeSet::new();
-        for &blob in required_blobs {
-            if !uploaded.insert(blob) {
-                continue;
-            }
+        for blob in entry.required_blobs(&result) {
             if let Err(err) = self.push_blob_if_missing(&mut session, store, blob, deadline) {
                 self.mark_cooldown();
                 return Err(err);
             }
         }
 
-        let entry_digest = Digest::hash_bytes(entry_bytes);
+        let encoded = entry.encode();
+        let object = VerifiedBytes::hash(&encoded);
+        let entry_digest = object.digest();
         let entry_hex = entry_digest.to_hex();
         if let Err(err) = self.put_object_with(
             &mut session,
             &format!("v1/scripts/{key_hex}/{entry_hex}"),
-            entry_bytes,
+            &RemoteWrite::Verified(object),
             deadline,
         ) {
             self.mark_cooldown();
             return Err(err);
         }
 
-        if let Err(err) = self.update_named_index(&mut session, "scripts", key_hex, entry_digest, deadline) {
+        if let Err(err) =
+            self.update_named_index(&mut session, "scripts", &key_hex, entry_digest, deadline)
+        {
             self.mark_cooldown();
             return Err(err);
         }
@@ -697,11 +716,15 @@ impl RemoteCas {
     ) -> io::Result<()> {
         let blob_hex = blob.to_hex();
         let rel = format!("v1/blobs/{blob_hex}");
-        if self.has_object_with(session, &rel, deadline).unwrap_or(false) {
+        if self
+            .has_intact_object_with(session, &rel, &blob, deadline)
+            .unwrap_or(false)
+        {
             return Ok(());
         }
         let bytes = store.read_blob(&blob)?;
-        self.put_object_with(session, &rel, &bytes, deadline)
+        let object = VerifiedBytes::check(&blob, &bytes)?;
+        self.put_object_with(session, &rel, &RemoteWrite::Verified(object), deadline)
     }
 
     fn update_named_index(
@@ -713,26 +736,23 @@ impl RemoteCas {
         deadline: Instant,
     ) -> io::Result<()> {
         let rel = format!("v1/{kind}/{key_hex}/index");
-        match &self.config.endpoint {
-            RemoteEndpoint::File(base) => {
-                let lock_path = base.join("v1").join(kind).join(key_hex).join("index.lock");
-                let _lock = FileLock::acquire_exclusive(&lock_path)?;
-                let existing = self
-                    .get_object_with(session, &rel, MAX_INDEX_BYTES, deadline)?
-                    .map(|b| parse_index(&b))
-                    .unwrap_or_default();
-                let updated = format_index(new_entry, &existing);
-                self.put_object_with(session, &rel, updated.as_bytes(), deadline)
-            }
-            RemoteEndpoint::Http { .. } => {
-                let existing = self
-                    .get_object_with(session, &rel, MAX_INDEX_BYTES, deadline)?
-                    .map(|b| parse_index(&b))
-                    .unwrap_or_default();
-                let updated = format_index(new_entry, &existing);
-                self.put_object_with(session, &rel, updated.as_bytes(), deadline)
-            }
-        }
+        let _lock = match &self.config.endpoint {
+            RemoteEndpoint::File(base) => Some(FileLock::acquire_exclusive(
+                &base.join("v1").join(kind).join(key_hex).join("index.lock"),
+            )?),
+            RemoteEndpoint::Http { .. } => None,
+        };
+        let existing = self
+            .get_object_with(session, &rel, MAX_INDEX_BYTES, deadline)?
+            .and_then(|bytes| ProbeIndex::parse(&bytes))
+            .unwrap_or_default();
+        let updated = ProbeIndex::from(new_entry).merge(&existing).encode();
+        self.put_object_with(
+            session,
+            &rel,
+            &RemoteWrite::Mutable(updated.as_bytes()),
+            deadline,
+        )
     }
 
     fn open_session(&self) -> HttpSession {
@@ -747,21 +767,22 @@ impl RemoteCas {
         }
     }
 
-    fn has_object_with(
+    fn has_intact_object_with(
         &self,
         session: &mut HttpSession,
         rel_path: &str,
+        digest: &Digest,
         deadline: Instant,
     ) -> io::Result<bool> {
         match &self.config.endpoint {
-            RemoteEndpoint::File(base) => Ok(base.join(rel_path).is_file()),
+            RemoteEndpoint::File(base) => Ok(object_is_intact(&base.join(rel_path), digest)),
             RemoteEndpoint::Http { host, port, prefix } => {
                 let target = Self::http_target(prefix, rel_path);
                 session.head(
                     host,
                     *port,
                     &target,
-                    self.config.token.as_deref(),
+                    self.config.token.as_ref(),
                     self.config.connect_timeout,
                     deadline,
                 )
@@ -814,7 +835,7 @@ impl RemoteCas {
                     host,
                     *port,
                     &target,
-                    self.config.token.as_deref(),
+                    self.config.token.as_ref(),
                     max_bytes,
                     self.config.connect_timeout,
                     deadline,
@@ -827,13 +848,16 @@ impl RemoteCas {
         &self,
         session: &mut HttpSession,
         rel_path: &str,
-        body: &[u8],
+        write: &RemoteWrite<'_>,
         deadline: Instant,
     ) -> io::Result<()> {
         match &self.config.endpoint {
             RemoteEndpoint::File(base) => {
                 let full = base.join(rel_path);
-                write_atomic(&full, body)
+                match write {
+                    RemoteWrite::Verified(object) => object.install(&full).map(drop),
+                    RemoteWrite::Mutable(bytes) => write_atomic(&full, bytes),
+                }
             }
             RemoteEndpoint::Http { host, port, prefix } => {
                 let target = Self::http_target(prefix, rel_path);
@@ -841,8 +865,8 @@ impl RemoteCas {
                     host,
                     *port,
                     &target,
-                    self.config.token.as_deref(),
-                    body,
+                    self.config.token.as_ref(),
+                    write.bytes(),
                     self.config.connect_timeout,
                     deadline,
                 )
@@ -851,69 +875,18 @@ impl RemoteCas {
     }
 }
 
-fn parse_index(bytes: &[u8]) -> Vec<Digest> {
-    if bytes.len() > MAX_INDEX_BYTES {
-        return Vec::new();
-    }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return Vec::new();
-    };
-    let mut lines = text.lines();
-    if lines.next() != Some(INDEX_HEADER) {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for line in lines {
-        let s = line.trim();
-        if s.len() != 64 {
-            continue;
-        }
-        if let Ok(d) = Digest::from_hex(s)
-            && !out.contains(&d)
-        {
-            out.push(d);
-            if out.len() >= MAX_INDEX_ENTRIES {
-                break;
-            }
-        }
-    }
-    out
+enum RemoteWrite<'a> {
+    Verified(VerifiedBytes<'a>),
+    Mutable(&'a [u8]),
 }
 
-fn format_index(head: Digest, existing: &[Digest]) -> String {
-    let mut out = String::from(INDEX_HEADER);
-    out.push('\n');
-    out.push_str(&head.to_hex());
-    out.push('\n');
-    let mut count = 1usize;
-    for d in existing {
-        if *d == head {
-            continue;
+impl RemoteWrite<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Verified(object) => object.bytes(),
+            Self::Mutable(bytes) => bytes,
         }
-        if count >= MAX_INDEX_ENTRIES {
-            break;
-        }
-        out.push_str(&d.to_hex());
-        out.push('\n');
-        count += 1;
     }
-    out
-}
-
-fn is_valid_dns_or_ipv4_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 253
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-}
-
-fn is_valid_ipv6_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 64
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
 }
 
 fn is_valid_http_prefix(prefix: &str) -> bool {
@@ -930,12 +903,6 @@ fn is_valid_http_prefix(prefix: &str) -> bool {
     })
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host == "::1"
-        || host.starts_with("127.")
-}
-
 fn remaining_timeout(deadline: Instant) -> io::Result<Duration> {
     let now = Instant::now();
     if now >= deadline {
@@ -948,13 +915,13 @@ fn remaining_timeout(deadline: Instant) -> io::Result<Duration> {
 }
 
 fn connect_bounded(
-    host: &str,
+    host: &RemoteHost,
     port: u16,
     connect_timeout: Duration,
     deadline: Instant,
 ) -> io::Result<TcpStream> {
     let _ = remaining_timeout(deadline)?;
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    let addrs = host.socket_addrs(port)?;
     if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -975,10 +942,8 @@ fn connect_bounded(
     Err(last_err.unwrap_or_else(|| io::Error::other("connect failed")))
 }
 
-fn format_host_header(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else if port == 80 {
+fn format_host_header(host: &RemoteHost, port: u16) -> String {
+    if port == 80 {
         host.to_string()
     } else {
         format!("{host}:{port}")
@@ -992,7 +957,7 @@ struct HttpSession {
 impl HttpSession {
     fn ensure_stream(
         &mut self,
-        host: &str,
+        host: &RemoteHost,
         port: u16,
         connect_timeout: Duration,
         deadline: Instant,
@@ -1006,20 +971,36 @@ impl HttpSession {
     #[allow(clippy::too_many_arguments)]
     fn get(
         &mut self,
-        host: &str,
+        host: &RemoteHost,
         port: u16,
         target: &str,
-        token: Option<&str>,
+        token: Option<&BearerToken>,
         max_bytes: usize,
         connect_timeout: Duration,
         deadline: Instant,
     ) -> io::Result<Option<Vec<u8>>> {
         let had_cached = self.stream.is_some();
-        match self.get_once(host, port, target, token, max_bytes, connect_timeout, deadline) {
+        match self.get_once(
+            host,
+            port,
+            target,
+            token,
+            max_bytes,
+            connect_timeout,
+            deadline,
+        ) {
             Ok(res) => Ok(res),
             Err(_) if had_cached && Instant::now() < deadline => {
                 self.stream = None;
-                self.get_once(host, port, target, token, max_bytes, connect_timeout, deadline)
+                self.get_once(
+                    host,
+                    port,
+                    target,
+                    token,
+                    max_bytes,
+                    connect_timeout,
+                    deadline,
+                )
             }
             Err(e) => {
                 self.stream = None;
@@ -1031,10 +1012,10 @@ impl HttpSession {
     #[allow(clippy::too_many_arguments)]
     fn get_once(
         &mut self,
-        host: &str,
+        host: &RemoteHost,
         port: u16,
         target: &str,
-        token: Option<&str>,
+        token: Option<&BearerToken>,
         max_bytes: usize,
         connect_timeout: Duration,
         deadline: Instant,
@@ -1049,7 +1030,7 @@ impl HttpSession {
             format_host_header(host, port)
         );
         if let Some(tok) = token {
-            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+            req.push_str(&format!("Authorization: Bearer {}\r\n", tok.as_str()));
         }
         req.push_str("\r\n");
         write_all_bounded(&mut stream, req.as_bytes(), deadline)?;
@@ -1099,10 +1080,10 @@ impl HttpSession {
 
     fn head(
         &mut self,
-        host: &str,
+        host: &RemoteHost,
         port: u16,
         target: &str,
-        token: Option<&str>,
+        token: Option<&BearerToken>,
         connect_timeout: Duration,
         deadline: Instant,
     ) -> io::Result<bool> {
@@ -1122,10 +1103,10 @@ impl HttpSession {
 
     fn head_once(
         &mut self,
-        host: &str,
+        host: &RemoteHost,
         port: u16,
         target: &str,
-        token: Option<&str>,
+        token: Option<&BearerToken>,
         connect_timeout: Duration,
         deadline: Instant,
     ) -> io::Result<bool> {
@@ -1139,7 +1120,7 @@ impl HttpSession {
             format_host_header(host, port)
         );
         if let Some(tok) = token {
-            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+            req.push_str(&format!("Authorization: Bearer {}\r\n", tok.as_str()));
         }
         req.push_str("\r\n");
         write_all_bounded(&mut stream, req.as_bytes(), deadline)?;
@@ -1158,10 +1139,10 @@ impl HttpSession {
     #[allow(clippy::too_many_arguments)]
     fn put(
         &mut self,
-        host: &str,
+        host: &RemoteHost,
         port: u16,
         target: &str,
-        token: Option<&str>,
+        token: Option<&BearerToken>,
         body: &[u8],
         connect_timeout: Duration,
         deadline: Instant,
@@ -1183,10 +1164,10 @@ impl HttpSession {
     #[allow(clippy::too_many_arguments)]
     fn put_once(
         &mut self,
-        host: &str,
+        host: &RemoteHost,
         port: u16,
         target: &str,
-        token: Option<&str>,
+        token: Option<&BearerToken>,
         body: &[u8],
         connect_timeout: Duration,
         deadline: Instant,
@@ -1202,7 +1183,7 @@ impl HttpSession {
             body.len()
         );
         if let Some(tok) = token {
-            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+            req.push_str(&format!("Authorization: Bearer {}\r\n", tok.as_str()));
         }
         req.push_str("\r\n");
         write_all_bounded(&mut stream, req.as_bytes(), deadline)?;
@@ -1324,7 +1305,9 @@ fn read_http_headers(
         };
         let key = name.trim();
         let val = val.trim();
-        if key.eq_ignore_ascii_case("transfer-encoding") || key.eq_ignore_ascii_case("content-encoding") {
+        if key.eq_ignore_ascii_case("transfer-encoding")
+            || key.eq_ignore_ascii_case("content-encoding")
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unsupported HTTP transfer/content encoding",

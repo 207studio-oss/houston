@@ -1,0 +1,1 @@
+{"out":[{"blob":"3333333333333333333333333333333333333333333333333333333333333333","executable":true,"rel":"gen/bindings.rs"},{"blob":"6666666666666666666666666666666666666666666666666666666666666666","executable":false,"rel":"empty.stamp"}],"stderr":"warning: \"quoted\"\n","stdout":"cargo:rustc-cfg=fast\n"}

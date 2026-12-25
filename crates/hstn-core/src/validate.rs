@@ -2,16 +2,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::digest::Digest;
-use crate::model::{Generation, InterfaceId, Read, SessionId, UnitId};
+use crate::model::{Generation, Read, SessionId, UnitId};
 use crate::path::{RPath, Root};
 
 pub trait InputOracle {
     fn read_file(&self, path: &RPath) -> Option<Digest>;
     fn exists(&self, path: &RPath) -> bool;
     fn env_digest(&self, name: &str) -> Option<Digest>;
-    fn tree_digest(&self, path: &RPath) -> Option<Digest>;
     fn root_value_digest(&self, root: Root) -> Option<Digest>;
-    fn spans_digest(&self, interface: InterfaceId) -> Option<Digest>;
     fn has_blob(&self, digest: &Digest) -> bool;
 }
 
@@ -20,9 +18,7 @@ pub enum ValidationError {
     FileMismatch(RPath),
     UnexpectedFile(RPath),
     EnvMismatch(String),
-    TreeMismatch(RPath),
     RootValueMismatch(Root),
-    SpansMismatch(InterfaceId),
     MissingBlob(Digest),
 }
 
@@ -32,9 +28,9 @@ impl fmt::Display for ValidationError {
             ValidationError::FileMismatch(p) => write!(f, "file read mismatch: {p:?}"),
             ValidationError::UnexpectedFile(p) => write!(f, "absent probe now exists: {p:?}"),
             ValidationError::EnvMismatch(k) => write!(f, "environment variable mismatch: {k}"),
-            ValidationError::TreeMismatch(p) => write!(f, "directory tree digest mismatch: {p:?}"),
-            ValidationError::RootValueMismatch(r) => write!(f, "root value spelling mismatch: {r:?}"),
-            ValidationError::SpansMismatch(i) => write!(f, "upstream spans sidecar mismatch: {i:?}"),
+            ValidationError::RootValueMismatch(r) => {
+                write!(f, "root value spelling mismatch: {r:?}")
+            }
             ValidationError::MissingBlob(d) => write!(f, "missing store blob: {d}"),
         }
     }
@@ -50,10 +46,6 @@ pub struct ValidatedGeneration {
 impl ValidatedGeneration {
     pub fn generation(&self) -> &Generation {
         &self.inner
-    }
-
-    pub fn into_inner(self) -> Generation {
-        self.inner
     }
 }
 
@@ -78,19 +70,9 @@ pub fn validate_inputs(
                     return Err(ValidationError::EnvMismatch(name.clone()));
                 }
             }
-            Read::Tree { path, digest } => {
-                if oracle.tree_digest(path).as_ref() != Some(digest) {
-                    return Err(ValidationError::TreeMismatch(path.clone()));
-                }
-            }
             Read::RootValue { root, digest } => {
                 if oracle.root_value_digest(*root).as_ref() != Some(digest) {
                     return Err(ValidationError::RootValueMismatch(*root));
-                }
-            }
-            Read::Spans { interface, digest } => {
-                if oracle.spans_digest(*interface).as_ref() != Some(digest) {
-                    return Err(ValidationError::SpansMismatch(*interface));
                 }
             }
         }

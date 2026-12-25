@@ -243,17 +243,11 @@ pub fn decode_args(bytes: &[u8]) -> io::Result<Vec<String>> {
     }
     let mut cur = Cursor { buf: bytes, pos: 0 };
     if cur.take(8)? != ARGS_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "bad args magic",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad args magic"));
     }
     let count = cur.u32()? as usize;
     if count > MAX_ENTRIES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "too many args",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "too many args"));
     }
     let mut args = Vec::with_capacity(count);
     for _ in 0..count {

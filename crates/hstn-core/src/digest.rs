@@ -12,7 +12,7 @@ pub enum DigestError {
 impl fmt::Display for DigestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DigestError::InvalidLength(n) => write!(f, "expected 64 hex chars, got {n}"),
+            DigestError::InvalidLength(n) => write!(f, "invalid hex length {n}"),
             DigestError::InvalidHexByte(b) => write!(f, "invalid hex byte 0x{b:02x}"),
         }
     }
@@ -21,8 +21,6 @@ impl fmt::Display for DigestError {
 impl std::error::Error for DigestError {}
 
 impl Digest {
-    pub const LEN: usize = 32;
-
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
@@ -36,28 +34,37 @@ impl Digest {
     }
 
     pub fn to_hex(&self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(64);
-        for &b in &self.0 {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        out
+        encode_hex(&self.0)
     }
 
     pub fn from_hex(hex: &str) -> Result<Self, DigestError> {
-        let bytes = hex.as_bytes();
-        if bytes.len() != 64 {
-            return Err(DigestError::InvalidLength(bytes.len()));
-        }
-        let mut out = [0u8; 32];
-        for i in 0..32 {
-            let hi = decode_nibble(bytes[i * 2])?;
-            let lo = decode_nibble(bytes[i * 2 + 1])?;
-            out[i] = (hi << 4) | lo;
-        }
-        Ok(Self(out))
+        decode_hex(hex)?
+            .try_into()
+            .map(Self)
+            .map_err(|_| DigestError::InvalidLength(hex.len()))
     }
+}
+
+pub fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn decode_hex(hex: &str) -> Result<Vec<u8>, DigestError> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(DigestError::InvalidLength(hex.len()));
+    }
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[hi, lo]| Ok((decode_nibble(hi)? << 4) | decode_nibble(lo)?))
+        .collect()
 }
 
 fn decode_nibble(b: u8) -> Result<u8, DigestError> {
@@ -101,10 +108,6 @@ impl CanonicalHasher {
     pub fn u64(&mut self, value: u64) -> &mut Self {
         self.inner.update(&value.to_le_bytes());
         self
-    }
-
-    pub fn bool(&mut self, value: bool) -> &mut Self {
-        self.u8(u8::from(value))
     }
 
     pub fn bytes(&mut self, data: &[u8]) -> &mut Self {

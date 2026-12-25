@@ -1,4 +1,5 @@
 use std::io;
+use std::path::{Component, Path, PathBuf};
 
 use hstn_core::MemoryPressure;
 
@@ -42,7 +43,10 @@ pub fn parse_linux_meminfo(text: &str) -> Option<(u64, u64, u64)> {
         let Some((k, rest)) = line.split_once(':') else {
             continue;
         };
-        let val = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok());
+        let val = rest
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok());
         match (k, val) {
             ("MemTotal", Some(v)) => total_kib = Some(v),
             ("MemAvailable", Some(v)) => avail_kib = Some(v),
@@ -53,7 +57,9 @@ pub fn parse_linux_meminfo(text: &str) -> Option<(u64, u64, u64)> {
     }
     let total = total_kib?.saturating_mul(1024);
     let avail = avail_kib?.saturating_mul(1024);
-    let swap_used = swap_total_kib.saturating_sub(swap_free_kib).saturating_mul(1024);
+    let swap_used = swap_total_kib
+        .saturating_sub(swap_free_kib)
+        .saturating_mul(1024);
     Some((total, avail, swap_used))
 }
 
@@ -81,18 +87,91 @@ pub fn parse_linux_psi(text: &str) -> MemoryPressure {
     }
 }
 
-pub fn parse_cgroup_limit(text: &str) -> Option<u64> {
-    let trimmed = text.trim();
-    if trimmed == "max" || trimmed.is_empty() {
-        return None;
+pub fn parse_cgroup_limit(text: &str) -> io::Result<Option<u64>> {
+    match text.trim() {
+        "max" => Ok(None),
+        bytes => parse_cgroup_bytes(bytes).map(Some),
     }
-    trimmed.parse::<u64>().ok()
+}
+
+pub fn parse_cgroup_bytes(text: &str) -> io::Result<u64> {
+    text.trim().parse::<u64>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unparseable cgroup byte count {text:?}"),
+        )
+    })
+}
+
+pub fn parse_cgroup_inactive_file(memory_stat: &str) -> io::Result<u64> {
+    memory_stat
+        .lines()
+        .find_map(|line| line.strip_prefix("inactive_file "))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cgroup memory.stat has no inactive_file",
+            )
+        })
+        .and_then(parse_cgroup_bytes)
+}
+
+pub fn cgroup_v2_dirs(mount: &Path, proc_self_cgroup: &str) -> io::Result<Vec<PathBuf>> {
+    let Some(cgroup) = proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+    else {
+        return Ok(Vec::new());
+    };
+    let relative = Path::new(cgroup)
+        .strip_prefix("/")
+        .ok()
+        .filter(|rel| rel.components().all(|c| matches!(c, Component::Normal(_))))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cgroup v2 path {cgroup:?} is not rooted in this namespace"),
+            )
+        })?;
+    let depth = relative.components().count();
+    Ok(mount
+        .join(relative)
+        .ancestors()
+        .take(depth + 1)
+        .map(Path::to_path_buf)
+        .collect())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CgroupMemoryLevel {
+    pub max_bytes: u64,
+    pub current_bytes: u64,
+    pub inactive_file_bytes: u64,
+}
+
+impl CgroupMemoryLevel {
+    pub fn available_bytes(&self) -> u64 {
+        self.max_bytes
+            .saturating_sub(self.current_bytes.saturating_sub(self.inactive_file_bytes))
+    }
+}
+
+pub fn cgroup_memory_bounds(
+    levels: &[CgroupMemoryLevel],
+    host_available_bytes: u64,
+) -> (Option<u64>, u64) {
+    let limit_bytes = levels.iter().map(|level| level.max_bytes).min();
+    let available_bytes = levels
+        .iter()
+        .map(CgroupMemoryLevel::available_bytes)
+        .fold(host_available_bytes, u64::min);
+    (limit_bytes, available_bytes)
 }
 
 #[cfg(target_os = "macos")]
 fn macos_snapshot() -> io::Result<MemorySnapshot> {
-    let total_bytes = sysctl_u64("hw.memsize")
-        .ok_or_else(|| io::Error::other("sysctl hw.memsize failed"))?;
+    let total_bytes =
+        sysctl_u64("hw.memsize").ok_or_else(|| io::Error::other("sysctl hw.memsize failed"))?;
     let available_bytes = macos_reclaimable_bytes().unwrap_or(0);
     let swap_used_bytes = macos_swap_used_bytes().unwrap_or(0);
     let pressure = match sysctl_i32("kern.memorystatus_vm_pressure_level") {
@@ -188,14 +267,23 @@ fn macos_swap_used_bytes() -> Option<u64> {
 #[cfg(target_os = "linux")]
 fn linux_snapshot() -> io::Result<MemorySnapshot> {
     let meminfo = std::fs::read_to_string("/proc/meminfo")?;
-    let (total_bytes, available_bytes, swap_used_bytes) = parse_linux_meminfo(&meminfo)
+    let (total_bytes, host_available_bytes, swap_used_bytes) = parse_linux_meminfo(&meminfo)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unparseable /proc/meminfo"))?;
-    let limit_bytes = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-        .ok()
-        .and_then(|s| parse_cgroup_limit(&s));
-    let pressure = std::fs::read_to_string("/proc/pressure/memory")
-        .map(|s| parse_linux_psi(&s))
-        .unwrap_or(MemoryPressure::Normal);
+    let cgroup_dirs = match read_if_present(Path::new("/proc/self/cgroup"))? {
+        Some(text) => cgroup_v2_dirs(Path::new("/sys/fs/cgroup"), &text)?,
+        None => Vec::new(),
+    };
+    let mut levels = Vec::new();
+    for dir in &cgroup_dirs {
+        if let Some(level) = linux_cgroup_level(dir)? {
+            levels.push(level);
+        }
+    }
+    let (limit_bytes, available_bytes) = cgroup_memory_bounds(&levels, host_available_bytes);
+    let mut pressure = linux_pressure(Path::new("/proc/pressure/memory"))?;
+    if let Some(leaf) = cgroup_dirs.first() {
+        pressure = pressure.max(linux_pressure(&leaf.join("memory.pressure"))?);
+    }
     Ok(MemorySnapshot {
         total_bytes,
         limit_bytes,
@@ -203,6 +291,48 @@ fn linux_snapshot() -> io::Result<MemorySnapshot> {
         swap_used_bytes,
         pressure,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn read_if_present(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cgroup_level(dir: &Path) -> io::Result<Option<CgroupMemoryLevel>> {
+    let Some(max_text) = read_if_present(&dir.join("memory.max"))? else {
+        return Ok(None);
+    };
+    let Some(max_bytes) = parse_cgroup_limit(&max_text)? else {
+        return Ok(None);
+    };
+    Ok(Some(CgroupMemoryLevel {
+        max_bytes,
+        current_bytes: parse_cgroup_bytes(&std::fs::read_to_string(dir.join("memory.current"))?)?,
+        inactive_file_bytes: parse_cgroup_inactive_file(&std::fs::read_to_string(
+            dir.join("memory.stat"),
+        )?)?,
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pressure(path: &Path) -> io::Result<MemoryPressure> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(parse_linux_psi(&text)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(MemoryPressure::Normal)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(windows)]

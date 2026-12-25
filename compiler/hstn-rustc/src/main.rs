@@ -7,7 +7,7 @@ use std::env::consts::EXE_SUFFIX;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read as IoRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use hstn_core::{
@@ -17,8 +17,8 @@ use hstn_core::{
 use hstn_runtime::{
     CasStore, DigestCache, FsOracle, LeaseTable, RemoteCas, RssStore, SingleflightOutcome,
     configured_cap_bytes, configured_min_free_disk_bytes, enter_singleflight_with_remote,
-    find_updated_crate_dir, has_active_unit_lock, hydrate_best_fork_session_cached,
-    live_host_budget, prune_incremental_crate_dir, snapshot_crate_dir_stamps,
+    find_updated_crate_dir, has_active_unit_lock, hstn_home, hydrate_best_fork_session_cached,
+    live_host_budget, prune_incremental_crate_dir, resolve_rustc_driver, snapshot_crate_dir_stamps,
     snapshot_incremental_session_for_dir,
 };
 use hstn_sys::{
@@ -38,18 +38,11 @@ const INTERNAL_TRACE_ENV: &str = "HSTN_INTERNAL_TRACE";
 const INTERNAL_ARGS_FILE_ENV: &str = "HSTN_INTERNAL_ARGS_FILE";
 const INLINE_DRIVER_ARGS_LIMIT: usize = 8 * 1024;
 const INLINE_RMETA_SCAN_CAP: u64 = 16 * 1024 * 1024;
+const EXIT_SUCCESS: i32 = 0;
+const EXIT_FAILURE: i32 = 1;
 
-fn hstn_home() -> PathBuf {
-    if let Some(v) = std::env::var_os("HSTN_HOME")
-        && !v.is_empty()
-    {
-        return PathBuf::from(v);
-    }
-    let base = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join(".cache").join("hstn")
+fn child_exit_code(status: ExitStatus) -> i32 {
+    status.code().unwrap_or(EXIT_FAILURE)
 }
 
 #[cfg(target_os = "macos")]
@@ -74,7 +67,10 @@ fn pinned_sysroot() -> io::Result<PathBuf> {
         if !lib.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("missing {}. Set HSTN_SYSROOT to the matching nightly", lib.display()),
+                format!(
+                    "missing {}. Set HSTN_SYSROOT to the matching nightly",
+                    lib.display()
+                ),
             ));
         }
     }
@@ -106,26 +102,6 @@ fn pinned_sysroot() -> PathBuf {
 
 fn bundle_digest() -> Digest {
     Digest::from_hex(env!("HSTN_BUNDLE_HEX")).unwrap_or_else(|_| Digest::hash_bytes(b"hstn-rustc"))
-}
-
-fn driver_executable() -> io::Result<PathBuf> {
-    if let Some(v) = std::env::var_os("HSTN_RUSTC_DRIVER")
-        && !v.is_empty()
-    {
-        return Ok(PathBuf::from(v));
-    }
-    let exe = std::env::current_exe()?;
-    let sibling = exe
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing parent dir"))?
-        .join(format!("hstn-rustc-driver{EXE_SUFFIX}"));
-    if sibling.is_file() {
-        return Ok(sibling);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("sibling hstn-rustc-driver not found at {}", sibling.display()),
-    ))
 }
 
 fn with_default_sysroot(raw_args: &[String], sysroot: &Path) -> Vec<String> {
@@ -188,49 +164,46 @@ fn attach_driver_args_with_limit(
     Ok(DriverArgsFile(Some(path)))
 }
 
-fn attach_driver_args(cmd: &mut Command, full_args: &[String]) -> io::Result<DriverArgsFile> {
-    attach_driver_args_with_limit(
-        cmd,
-        full_args,
-        &hstn_home().join("leases"),
-        INLINE_DRIVER_ARGS_LIMIT,
-    )
-}
-
-fn driver_command(driver: &Path, sysroot: &Path) -> io::Result<Command> {
+fn driver_invocation(
+    full_args: &[String],
+    home: &Path,
+    sysroot: &Path,
+) -> io::Result<(Command, DriverArgsFile)> {
+    let driver = resolve_rustc_driver(&std::env::current_exe()?)?;
     let mut cmd = Command::new(driver);
     configure_driver_environment(&mut cmd, sysroot)?;
-    Ok(cmd)
+    let args_file = attach_driver_args_with_limit(
+        &mut cmd,
+        full_args,
+        &home.join("leases"),
+        INLINE_DRIVER_ARGS_LIMIT,
+    )?;
+    Ok((cmd, args_file))
 }
 
-fn run_driver_passthrough(effective_args: &[String], sysroot: &Path) -> ExitCode {
-    let Ok(driver) = driver_executable() else {
-        eprintln!("hstn-rustc: sibling hstn-rustc-driver binary not found");
-        return ExitCode::FAILURE;
-    };
-    let Ok(mut cmd) = driver_command(&driver, sysroot) else {
-        eprintln!("hstn-rustc: failed to configure driver environment");
-        return ExitCode::FAILURE;
-    };
-    let Ok(_args_file) = attach_driver_args(&mut cmd, effective_args) else {
-        eprintln!("hstn-rustc: failed to stage driver arguments");
-        return ExitCode::FAILURE;
+fn run_driver_passthrough(effective_args: &[String], home: &Path, sysroot: &Path) -> i32 {
+    let (mut cmd, _args_file) = match driver_invocation(effective_args, home, sysroot) {
+        Ok(invocation) => invocation,
+        Err(err) => {
+            eprintln!("hstn-rustc: {err}");
+            return EXIT_FAILURE;
+        }
     };
     match cmd.status() {
-        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+        Ok(status) => child_exit_code(status),
         Err(err) => {
             eprintln!("hstn-rustc: failed to launch hstn-rustc-driver: {err}");
-            ExitCode::FAILURE
+            EXIT_FAILURE
         }
     }
 }
 
-fn run_cached_probe(effective_args: &[String], bundle: Digest, sysroot: &Path) -> ExitCode {
+fn run_cached_probe(effective_args: &[String], bundle: Digest, home: &Path, sysroot: &Path) -> i32 {
     let reads_stdin = effective_args[1..].iter().any(|a| a == "-");
     let stdin_bytes = if reads_stdin {
         let mut buf = Vec::new();
         if io::stdin().read_to_end(&mut buf).is_err() {
-            return run_driver_passthrough(effective_args, sysroot);
+            return run_driver_passthrough(effective_args, home, sysroot);
         }
         Some(buf)
     } else {
@@ -238,7 +211,7 @@ fn run_cached_probe(effective_args: &[String], bundle: Digest, sysroot: &Path) -
     };
 
     if stdin_bytes.as_ref().is_some_and(|b| b.len() > 64 * 1024) {
-        return run_driver_with_stdin(effective_args, sysroot, stdin_bytes.as_deref());
+        return run_driver_with_stdin(effective_args, home, sysroot, stdin_bytes.as_deref());
     }
 
     let mut h = CanonicalHasher::new("hstn.probe_cache.v1");
@@ -261,7 +234,7 @@ fn run_cached_probe(effective_args: &[String], bundle: Digest, sysroot: &Path) -
         h.u8(0);
     }
     let key = h.finalize().to_hex();
-    let cache_path = hstn_home()
+    let cache_path = home
         .join("probes-cache")
         .join(&key[..2])
         .join(format!("{key}.json"));
@@ -272,27 +245,22 @@ fn run_cached_probe(effective_args: &[String], bundle: Digest, sysroot: &Path) -
     {
         let _ = io::stdout().write_all(stdout.as_bytes());
         let _ = io::stderr().write_all(stderr.as_bytes());
-        return ExitCode::SUCCESS;
+        return EXIT_SUCCESS;
     }
 
-    let Ok(driver) = driver_executable() else {
-        eprintln!("hstn-rustc: sibling hstn-rustc-driver binary not found");
-        return ExitCode::FAILURE;
-    };
-    let Ok(mut cmd) = driver_command(&driver, sysroot) else {
-        eprintln!("hstn-rustc: failed to configure driver environment");
-        return ExitCode::FAILURE;
-    };
-    let Ok(_args_file) = attach_driver_args(&mut cmd, effective_args) else {
-        eprintln!("hstn-rustc: failed to stage driver arguments");
-        return ExitCode::FAILURE;
+    let (mut cmd, _args_file) = match driver_invocation(effective_args, home, sysroot) {
+        Ok(invocation) => invocation,
+        Err(err) => {
+            eprintln!("hstn-rustc: {err}");
+            return EXIT_FAILURE;
+        }
     };
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     }
     let Ok(mut child) = cmd.spawn() else {
-        return ExitCode::FAILURE;
+        return EXIT_FAILURE;
     };
     if let Some(ref data) = stdin_bytes
         && let Some(mut stdin_pipe) = child.stdin.take()
@@ -300,7 +268,7 @@ fn run_cached_probe(effective_args: &[String], bundle: Digest, sysroot: &Path) -
         let _ = stdin_pipe.write_all(data);
     }
     let Ok(output) = child.wait_with_output() else {
-        return ExitCode::FAILURE;
+        return EXIT_FAILURE;
     };
     let _ = io::stdout().write_all(&output.stdout);
     let _ = io::stderr().write_all(&output.stderr);
@@ -315,31 +283,27 @@ fn run_cached_probe(effective_args: &[String], bundle: Digest, sysroot: &Path) -
             let _ = write_atomic(&cache_path, &bytes);
         }
     }
-    ExitCode::from(output.status.code().unwrap_or(1) as u8)
+    child_exit_code(output.status)
 }
 
 fn run_driver_with_stdin(
     effective_args: &[String],
+    home: &Path,
     sysroot: &Path,
     stdin_bytes: Option<&[u8]>,
-) -> ExitCode {
-    let Ok(driver) = driver_executable() else {
-        eprintln!("hstn-rustc: sibling hstn-rustc-driver binary not found");
-        return ExitCode::FAILURE;
-    };
-    let Ok(mut cmd) = driver_command(&driver, sysroot) else {
-        eprintln!("hstn-rustc: failed to configure driver environment");
-        return ExitCode::FAILURE;
-    };
-    let Ok(_args_file) = attach_driver_args(&mut cmd, effective_args) else {
-        eprintln!("hstn-rustc: failed to stage driver arguments");
-        return ExitCode::FAILURE;
+) -> i32 {
+    let (mut cmd, _args_file) = match driver_invocation(effective_args, home, sysroot) {
+        Ok(invocation) => invocation,
+        Err(err) => {
+            eprintln!("hstn-rustc: {err}");
+            return EXIT_FAILURE;
+        }
     };
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     }
     let Ok(mut child) = cmd.spawn() else {
-        return ExitCode::FAILURE;
+        return EXIT_FAILURE;
     };
     if let Some(data) = stdin_bytes
         && let Some(mut pipe) = child.stdin.take()
@@ -347,8 +311,8 @@ fn run_driver_with_stdin(
         let _ = pipe.write_all(data);
     }
     match child.wait() {
-        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
-        Err(_) => ExitCode::FAILURE,
+        Ok(status) => child_exit_code(status),
+        Err(_) => EXIT_FAILURE,
     }
 }
 
@@ -356,7 +320,10 @@ fn rcgu_objects_for(job: &ParsedJob) -> Vec<PathBuf> {
     if !job.has_debuginfo && !job.is_linked {
         return Vec::new();
     }
-    let prefix = format!("{}{}.{}.", job.crate_name, job.extra_filename, job.crate_name);
+    let prefix = format!(
+        "{}{}.{}.",
+        job.crate_name, job.extra_filename, job.crate_name
+    );
     let Ok(rd) = fs::read_dir(&job.out_dir) else {
         return Vec::new();
     };
@@ -414,9 +381,10 @@ fn replay_generation(
     let outputs = doc["outputs"]
         .as_array()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing outputs"))?;
-    let target_root = job.bindings.get(Root::Target).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "missing target root binding")
-    })?;
+    let target_root = job
+        .bindings
+        .get(Root::Target)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing target root binding"))?;
     let allow_executable = job.is_linked || job.is_build_script;
 
     let mut planned: Vec<PlannedOutput> = Vec::with_capacity(outputs.len());
@@ -527,7 +495,8 @@ fn ingest_traced_compile(
 ) -> io::Result<Option<Generation>> {
     let _gc_lease = store.shared_gc_lease()?;
 
-    let mut reads: Vec<Read> = Vec::with_capacity(trace.files.len() + trace.absents.len() + trace.envs.len());
+    let mut reads: Vec<Read> =
+        Vec::with_capacity(trace.files.len() + trace.absents.len() + trace.envs.len());
     let mut root_tainted: Vec<Root> = Vec::new();
 
     for (path, digest) in &trace.files {
@@ -552,7 +521,10 @@ fn ingest_traced_compile(
             && val.is_some()
             && let Some(raw_out) = std::env::var_os("OUT_DIR")
         {
-            Some(job.bindings.normalize_env_digest("OUT_DIR", Path::new(&raw_out)))
+            Some(
+                job.bindings
+                    .normalize_env_digest("OUT_DIR", Path::new(&raw_out)),
+            )
         } else {
             *val
         };
@@ -684,15 +656,13 @@ fn ingest_traced_compile(
     }
 
     let rmeta = primary_blob.unwrap_or_else(|| members[0].digest);
-    let spans = store.put_bytes(b"")?;
-    digest_cache.seed(&store.blob_path(&spans), spans);
     let diag_doc = json!({
         "stdout": replace_roots_with_tokens(stdout_str, &job.bindings, &job.extra_filename),
         "stderr": replace_roots_with_tokens(stderr_str, &job.bindings, &job.extra_filename),
         "outputs": output_records,
     });
-    let diag_bytes = serde_json::to_vec(&diag_doc)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let diag_bytes =
+        serde_json::to_vec(&diag_doc).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let diagnostics = store.put_bytes(&diag_bytes)?;
     digest_cache.seed(&store.blob_path(&diagnostics), diagnostics);
 
@@ -700,11 +670,7 @@ fn ingest_traced_compile(
         probe: job.probe_id,
         reads,
         interface: Interface { rmeta },
-        body: Body {
-            members,
-            spans,
-            debug: debug_roots.clone(),
-        },
+        body: Body { members },
         diagnostics,
         session,
         debug_roots,
@@ -778,12 +744,11 @@ fn read_bounded_trace(path: &Path) -> io::Result<CompileTrace> {
 
 fn spawn_driver_traced(
     args: &[String],
+    home: &Path,
     sysroot: &Path,
     trace_file: &Path,
-) -> io::Result<(ExitCode, Vec<u8>, Vec<u8>, u64)> {
-    let driver = driver_executable()?;
-    let mut cmd = driver_command(&driver, sysroot)?;
-    let _args_file = attach_driver_args(&mut cmd, args)?;
+) -> io::Result<(i32, Vec<u8>, Vec<u8>, u64)> {
+    let (mut cmd, _args_file) = driver_invocation(args, home, sysroot)?;
     let mut child = cmd
         .env(INTERNAL_TRACE_ENV, trace_file)
         .stdout(Stdio::piped())
@@ -806,16 +771,22 @@ fn spawn_driver_traced(
     let res = wait_with_maxrss(child)?;
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
-    let code = ExitCode::from(res.status.code().unwrap_or(1) as u8);
-    Ok((code, stdout, stderr, res.max_rss_bytes))
+    Ok((
+        child_exit_code(res.status),
+        stdout,
+        stderr,
+        res.max_rss_bytes,
+    ))
 }
 
 fn build_script_exe_path(job: &ParsedJob) -> PathBuf {
     if let Some(explicit) = &job.explicit_output {
         return explicit.clone();
     }
-    job.out_dir
-        .join(format!("{}{}{EXE_SUFFIX}", job.crate_name, job.extra_filename))
+    job.out_dir.join(format!(
+        "{}{}{EXE_SUFFIX}",
+        job.crate_name, job.extra_filename
+    ))
 }
 
 fn choose_tail_threads(job: &ParsedJob, table: Option<&LeaseTable>) -> usize {
@@ -871,19 +842,45 @@ fn rewrite_incremental_arg(args: &[String], isolated_dir: &Path) -> Vec<String> 
     out
 }
 
+struct ShareConfig {
+    remote: Option<RemoteCas>,
+    cap_bytes: u64,
+    min_free_disk_bytes: u64,
+}
+
+impl ShareConfig {
+    fn from_env(home: &Path) -> io::Result<Self> {
+        Ok(Self {
+            remote: RemoteCas::from_env(home)?,
+            cap_bytes: configured_cap_bytes()?,
+            min_free_disk_bytes: configured_min_free_disk_bytes()?,
+        })
+    }
+}
+
 fn run_shareable(
     job: &ParsedJob,
     effective_args: &[String],
+    home: &Path,
     sysroot: &Path,
     digest_cache: &DigestCache,
-) -> ExitCode {
-    let home = hstn_home();
-    let Ok(store) = CasStore::open(home.clone()) else {
+) -> i32 {
+    let ShareConfig {
+        remote,
+        cap_bytes: cap,
+        min_free_disk_bytes: min_free_disk,
+    } = match ShareConfig::from_env(home) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("hstn-rustc: {err}");
+            return EXIT_FAILURE;
+        }
+    };
+    let Ok(store) = CasStore::open(home.to_path_buf()) else {
         log_event(&format!("private {} store-error", job.crate_name));
-        return run_driver_passthrough(effective_args, sysroot);
+        return run_driver_passthrough(effective_args, home, sysroot);
     };
     let oracle = FsOracle::new(job.bindings.clone(), &store).with_digest_cache(digest_cache);
-    let remote = RemoteCas::from_env(&home);
 
     match enter_singleflight_with_remote(&store, job.probe_id, &oracle, remote.as_ref()) {
         Ok(SingleflightOutcome::Replayed(valid)) => {
@@ -892,10 +889,10 @@ fn run_shareable(
                     let _ = buildscript::install_trampoline(&build_script_exe_path(job));
                 }
                 log_event(&format!("hit {}", job.crate_name));
-                return ExitCode::SUCCESS;
+                return EXIT_SUCCESS;
             }
             log_event(&format!("private {} replay-error", job.crate_name));
-            run_driver_passthrough(effective_args, sysroot)
+            run_driver_passthrough(effective_args, home, sysroot)
         }
         Ok(SingleflightOutcome::Produce(producer_guard)) => {
             let isolated_inc: Option<PathBuf> = job.incremental_dir.as_deref().and_then(|inc| {
@@ -946,7 +943,7 @@ fn run_shareable(
             } else {
                 Warmth::Cold
             };
-            let rss_store = RssStore::open(&home).ok();
+            let rss_store = RssStore::open(home).ok();
             let rss_key = RssKey {
                 unit: job.unit_id,
                 phase,
@@ -956,7 +953,7 @@ fn run_shareable(
                 .as_ref()
                 .map(|r| r.predict(rss_key, 128 << 20))
                 .unwrap_or(128 << 20);
-            let lease_table = LeaseTable::open(&home).ok();
+            let lease_table = LeaseTable::open(home).ok();
             let requested_threads = choose_tail_threads(job, lease_table.as_ref());
             let (lease_guard, tail_threads) = match lease_table.as_ref().and_then(|table| {
                 let req = AdmissionRequest {
@@ -965,7 +962,6 @@ fn run_shareable(
                     phase,
                     predicted_bytes: predicted,
                     threads: requested_threads,
-                    priority: true,
                 };
                 table
                     .admit_adaptive(
@@ -986,34 +982,34 @@ fn run_shareable(
                 .and_then(|v| v.into_string().ok())
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "/hstn-root-ws".to_string());
-            let mut compile_args = prepare_compile_args(effective_args, job, &ws_virt, tail_threads);
+            let mut compile_args =
+                prepare_compile_args(effective_args, job, &ws_virt, tail_threads);
             if let Some(ref iso) = isolated_inc {
                 compile_args = rewrite_incremental_arg(&compile_args, iso);
             }
-            let result = spawn_driver_traced(&compile_args, sysroot, &trace_file);
+            let result = spawn_driver_traced(&compile_args, home, sysroot, &trace_file);
             drop(lease_guard);
 
             match result {
                 Ok((code, stdout, stderr, max_rss)) => {
+                    let mut exit = code;
                     let mut published_gen: Option<Generation> = None;
-                    if code == ExitCode::SUCCESS {
+                    if code == EXIT_SUCCESS {
                         if let Some(rss) = &rss_store {
                             let _ = rss.record(rss_key, max_rss);
                         }
-                        let cap = configured_cap_bytes();
-                        let min_free_disk = configured_min_free_disk_bytes();
                         let auto_gc = std::env::var_os("HSTN_AUTO_GC").is_none_or(|v| v != "0");
-                        let free_before = available_disk_bytes(&home).ok();
+                        let free_before = available_disk_bytes(home).ok();
                         let over_cap = store
                             .estimated_blob_bytes()
                             .is_some_and(|est| est > cap.saturating_add(cap / 4));
                         let under_min_free = min_free_disk > 0
                             && free_before.is_some_and(|free| free < min_free_disk);
                         if auto_gc && (over_cap || under_min_free) {
-                            let _ = store.try_gc_nonblocking(cap, &[]);
+                            let _ = store.try_gc_nonblocking(cap);
                         }
                         let low_disk = min_free_disk > 0
-                            && available_disk_bytes(&home)
+                            && available_disk_bytes(home)
                                 .ok()
                                 .is_some_and(|free| free < min_free_disk);
                         if low_disk {
@@ -1027,30 +1023,40 @@ fn run_shareable(
                         } else {
                             let parsed_trace: Option<CompileTrace> =
                                 read_bounded_trace(&trace_file).ok();
-                            let new_session = if isolated_inc.is_none() {
-                                job.incremental_dir.as_deref().and_then(|inc| {
-                                    let trace = parsed_trace.as_ref()?;
+                            let snapshot = match (
+                                isolated_inc.is_none(),
+                                job.incremental_dir.as_deref(),
+                                parsed_trace.as_ref(),
+                            ) {
+                                (true, Some(inc), Some(trace)) => {
                                     let ws_files = extract_traced_ws_files(trace, job);
                                     let exact_dir = before_stamps.as_ref().and_then(|before| {
                                         find_updated_crate_dir(inc, &job.crate_name, before)
                                     });
-                                    let sid = snapshot_incremental_session_for_dir(
+                                    let snapshot = snapshot_incremental_session_for_dir(
                                         &store,
                                         inc,
                                         &job.crate_name,
                                         exact_dir.as_deref(),
                                         job.unit_id,
                                         ws_files,
-                                    )
-                                    .ok()
-                                    .flatten();
+                                    );
                                     if let Some(dir_name) = exact_dir.as_deref() {
                                         let _ = prune_incremental_crate_dir(inc, dir_name, 1);
                                     }
-                                    sid
-                                })
-                            } else {
-                                None
+                                    snapshot
+                                }
+                                _ => Ok(None),
+                            };
+                            let new_session = match snapshot {
+                                Ok(session) => session,
+                                Err(err) => {
+                                    if err.kind() == io::ErrorKind::InvalidInput {
+                                        eprintln!("hstn-rustc: {err}");
+                                        exit = EXIT_FAILURE;
+                                    }
+                                    None
+                                }
                             };
                             if let Some(sid) = new_session
                                 && let Ok(sess) = store.load_session(sid)
@@ -1068,19 +1074,22 @@ fn run_shareable(
                             if forked_base.is_some() {
                                 log_event(&format!("fork-hit {}", job.crate_name));
                             }
-                            published_gen = parsed_trace.as_ref().and_then(|trace| {
-                                ingest_traced_compile(
-                                    &store,
-                                    digest_cache,
-                                    job,
-                                    trace,
-                                    &stdout,
-                                    &stderr,
-                                    new_session,
-                                )
-                                .ok()
-                                .flatten()
-                            });
+                            published_gen = parsed_trace
+                                .as_ref()
+                                .filter(|_| exit == EXIT_SUCCESS)
+                                .and_then(|trace| {
+                                    ingest_traced_compile(
+                                        &store,
+                                        digest_cache,
+                                        job,
+                                        trace,
+                                        &stdout,
+                                        &stderr,
+                                        new_session,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                });
                             if job.is_build_script {
                                 let _ =
                                     buildscript::install_trampoline(&build_script_exe_path(job));
@@ -1099,10 +1108,12 @@ fn run_shareable(
                     }
                     let _ = fs::remove_file(&trace_file);
                     drop(producer_guard);
-                    if let (Some(remote_cas), Some(gen_to_push)) = (remote.as_ref(), published_gen.as_ref()) {
+                    if let (Some(remote_cas), Some(gen_to_push)) =
+                        (remote.as_ref(), published_gen.as_ref())
+                    {
                         let _ = remote_cas.push_generation(&store, gen_to_push);
                     }
-                    code
+                    exit
                 }
                 Err(err) => {
                     if let Some(ref iso) = isolated_inc {
@@ -1110,18 +1121,29 @@ fn run_shareable(
                     }
                     let _ = fs::remove_file(&trace_file);
                     eprintln!("hstn-rustc: driver compile spawn failed: {err}");
-                    ExitCode::FAILURE
+                    EXIT_FAILURE
                 }
             }
         }
         Err(_) => {
             log_event(&format!("private {} singleflight-error", job.crate_name));
-            run_driver_passthrough(effective_args, sysroot)
+            run_driver_passthrough(effective_args, home, sysroot)
         }
     }
 }
 
-fn main() -> ExitCode {
+fn main() {
+    std::process::exit(run());
+}
+
+fn run() -> i32 {
+    let home = match hstn_home() {
+        Ok(home) => home,
+        Err(err) => {
+            eprintln!("hstn-rustc: {err}");
+            return EXIT_FAILURE;
+        }
+    };
     let os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(argv0) = os_args.first().map(PathBuf::from)
         && buildscript::is_trampoline_invocation(&argv0)
@@ -1129,7 +1151,7 @@ fn main() -> ExitCode {
         return buildscript::run_trampoline(
             &argv0,
             os_args.into_iter().skip(1).collect(),
-            hstn_home(),
+            home,
             bundle_digest(),
         );
     }
@@ -1143,26 +1165,26 @@ fn main() -> ExitCode {
         Ok(root) => root,
         Err(err) => {
             eprintln!("hstn-rustc: {err}");
-            return ExitCode::FAILURE;
+            return EXIT_FAILURE;
         }
     };
     #[cfg(not(target_os = "macos"))]
     let sysroot = pinned_sysroot();
     let effective_args = with_default_sysroot(&raw_args, &sysroot);
     let bundle = bundle_digest();
-    let digest_cache = DigestCache::open(&hstn_home());
+    let digest_cache = DigestCache::open(&home);
 
     match classify(&effective_args, bundle, &sysroot, &digest_cache) {
         CompilePlan::Probe => {
             log_event("probe");
-            run_cached_probe(&effective_args, bundle, &sysroot)
+            run_cached_probe(&effective_args, bundle, &home, &sysroot)
         }
         CompilePlan::Private { crate_name, reason } => {
             log_event(&format!("private {crate_name} {reason}"));
-            run_driver_passthrough(&effective_args, &sysroot)
+            run_driver_passthrough(&effective_args, &home, &sysroot)
         }
         CompilePlan::Shareable(job) => {
-            run_shareable(&job, &effective_args, &sysroot, &digest_cache)
+            run_shareable(&job, &effective_args, &home, &sysroot, &digest_cache)
         }
     }
 }
@@ -1207,7 +1229,10 @@ mod tests {
     #[test]
     fn trace_binary_codec_round_trips_and_rejects_truncation() {
         let sample = CompileTrace {
-            files: vec![(PathBuf::from("src/lib.rs"), Digest::hash_bytes(b"fn a() {}"))],
+            files: vec![(
+                PathBuf::from("src/lib.rs"),
+                Digest::hash_bytes(b"fn a() {}"),
+            )],
             absents: vec![PathBuf::from("src/missing.rs")],
             envs: vec![
                 ("FOO".into(), Some(Digest::hash_bytes(b"bar"))),
@@ -1274,7 +1299,6 @@ mod tests {
         let digest_cache = DigestCache::open(&dir.join("home"));
         let blob = store.put_bytes(b"rmeta").unwrap();
         let undeclared = store.put_bytes(b"secret").unwrap();
-        let spans = store.put_bytes(b"").unwrap();
         let bindings = hstn_runtime::RootBindings::new()
             .with_root(Root::Ws, &ws)
             .with_root(Root::Target, &tgt);
@@ -1318,8 +1342,6 @@ mod tests {
                         name: "libdemo.rmeta".into(),
                         digest: blob,
                     }],
-                    spans,
-                    debug: vec![],
                 },
                 diagnostics: diag,
                 session: None,

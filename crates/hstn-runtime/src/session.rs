@@ -5,23 +5,16 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use hstn_core::{
-    Digest, RPath, Root, Session, SessionForkCandidate, SessionId, UnitId, select_fork_base,
+    Digest, RPath, Root, Session, SessionForkCandidate, SessionId, UnitId, decode_hex, encode_hex,
+    select_fork_base,
 };
 use hstn_sys::{FileLock, install_new_inode_atomic, write_atomic};
 use serde_json::{Value, json};
 
+use crate::config::configured_max_unit_sessions;
 use crate::digest_cache::DigestCache;
 use crate::oracle::RootBindings;
 use crate::store::{CasStore, hash_file_streaming};
-
-const DEFAULT_MAX_UNIT_SESSIONS: usize = 3;
-
-fn configured_max_unit_sessions() -> usize {
-    std::env::var("HSTN_MAX_UNIT_SESSIONS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_MAX_UNIT_SESSIONS)
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionForkRecord {
@@ -40,7 +33,7 @@ pub fn crate_dir_has_active_lock(crate_dir: &Path) -> bool {
     rd.filter_map(Result::ok).any(|e| {
         let p = e.path();
         p.extension().and_then(|ext| ext.to_str()) == Some("lock")
-            && FileLock::is_held_by_other(&p)
+            && FileLock::is_held_by_other(&p).unwrap_or(true)
     })
 }
 
@@ -121,16 +114,6 @@ pub fn find_updated_crate_dir(
     best.map(|(_, _, name)| name)
 }
 
-pub fn snapshot_incremental_session(
-    store: &CasStore,
-    inc_dir: &Path,
-    crate_name: &str,
-    unit: UnitId,
-    files: BTreeMap<RPath, Digest>,
-) -> io::Result<Option<SessionId>> {
-    snapshot_incremental_session_for_dir(store, inc_dir, crate_name, None, unit, files)
-}
-
 pub fn snapshot_incremental_session_for_dir(
     store: &CasStore,
     inc_dir: &Path,
@@ -139,6 +122,7 @@ pub fn snapshot_incremental_session_for_dir(
     unit: UnitId,
     files: BTreeMap<RPath, Digest>,
 ) -> io::Result<Option<SessionId>> {
+    let max_unit_sessions = configured_max_unit_sessions()?;
     let _gc_lease = store.shared_gc_lease()?;
     let Some((crate_dir_name, session_stem, session_dir)) =
         find_newest_committed_session_in(inc_dir, crate_name, target_crate_dir)
@@ -192,17 +176,8 @@ pub fn snapshot_incremental_session_for_dir(
         session_files,
     };
     write_fork_record(store, &record)?;
-    let _ = prune_unit_fork_records(store, unit, configured_max_unit_sessions());
+    prune_unit_fork_records(store, unit, max_unit_sessions);
     Ok(Some(id))
-}
-
-pub fn hydrate_best_fork_session(
-    store: &CasStore,
-    inc_dir: &Path,
-    unit: UnitId,
-    bindings: &RootBindings,
-) -> io::Result<Option<SessionId>> {
-    hydrate_best_fork_session_cached(store, inc_dir, unit, bindings, None)
 }
 
 pub fn hydrate_best_fork_session_cached(
@@ -233,9 +208,7 @@ pub fn hydrate_best_fork_session_cached(
     };
     let verified: Vec<SessionForkRecord> = records
         .into_iter()
-        .filter(|rec| {
-            !rec.session_files.is_empty() && rec.session_files.values().all(&verify_blob)
-        })
+        .filter(|rec| !rec.session_files.is_empty() && rec.session_files.values().all(&verify_blob))
         .collect();
     if verified.is_empty() {
         return Ok(None);
@@ -279,6 +252,7 @@ pub fn hydrate_best_fork_session_cached(
     if crate_dir_has_active_lock(&crate_dir) {
         return Ok(None);
     }
+    store.mark_session_used(chosen.id)?;
     let session_dir = crate_dir.join(format!("{}-final", chosen.session_stem));
     fs::create_dir_all(&session_dir)?;
 
@@ -293,81 +267,8 @@ pub fn hydrate_best_fork_session_cached(
     Ok(Some(chosen.id))
 }
 
-pub fn hydrate_fork_session_with_files(
-    store: &CasStore,
-    inc_dir: &Path,
-    unit: UnitId,
-    current_files: &BTreeMap<RPath, Digest>,
-) -> io::Result<Option<SessionId>> {
-    let records = load_fork_records(store, unit);
-    if records.is_empty() {
-        return Ok(None);
-    }
-    for rec in &records {
-        let dir = inc_dir.join(&rec.crate_dir_name);
-        if crate_dir_has_active_lock(&dir) || crate_dir_has_committed_session(&dir) {
-            return Ok(None);
-        }
-    }
-    let verified: Vec<SessionForkRecord> = records
-        .into_iter()
-        .filter(|rec| {
-            !rec.session_files.is_empty()
-                && rec.session_files.values().all(|d| store.verify_blob(d))
-        })
-        .collect();
-    let candidates: Vec<SessionForkCandidate> = verified
-        .iter()
-        .map(|rec| SessionForkCandidate {
-            id: rec.id,
-            unit: rec.unit,
-            files: rec.files.clone(),
-        })
-        .collect();
-    let Some(chosen_id) = select_fork_base(unit, current_files, &candidates) else {
-        return Ok(None);
-    };
-    let Some(chosen) = verified.into_iter().find(|r| r.id == chosen_id) else {
-        return Ok(None);
-    };
-
-    let crate_dir = inc_dir.join(&chosen.crate_dir_name);
-    if crate_dir_has_active_lock(&crate_dir) {
-        return Ok(None);
-    }
-    let session_dir = crate_dir.join(format!("{}-final", chosen.session_stem));
-    fs::create_dir_all(&session_dir)?;
-    for (name, digest) in &chosen.session_files {
-        install_new_inode_atomic(&store.blob_path(digest), &session_dir.join(name), false)?;
-    }
-    write_atomic(&crate_dir.join(format!("{}.lock", chosen.session_stem)), b"")?;
-    Ok(Some(chosen.id))
-}
-
 pub fn prune_incremental_crate_dir(inc_dir: &Path, crate_dir_name: &str, keep: usize) -> usize {
     prune_crate_dir(&inc_dir.join(crate_dir_name), keep)
-}
-
-pub fn prune_incremental_sessions(inc_dir: &Path, crate_name: &str, keep: usize) -> usize {
-    let prefix = format!("{crate_name}-");
-    let Ok(rd) = fs::read_dir(inc_dir) else {
-        return 0;
-    };
-    let mut removed = 0usize;
-    for entry in rd.filter_map(Result::ok) {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.starts_with(&prefix) {
-            continue;
-        }
-        removed += prune_crate_dir(&entry.path(), keep);
-    }
-    removed
 }
 
 fn prune_crate_dir(crate_dir: &Path, keep: usize) -> usize {
@@ -393,7 +294,7 @@ fn prune_crate_dir(crate_dir: &Path, keep: usize) -> usize {
             continue;
         }
         let lock_path = crate_dir.join(format!("{stem}.lock"));
-        if FileLock::is_held_by_other(&lock_path) {
+        if FileLock::is_held_by_other(&lock_path).unwrap_or(true) {
             continue;
         }
         let mtime = entry
@@ -410,7 +311,7 @@ fn prune_crate_dir(crate_dir: &Path, keep: usize) -> usize {
     let mut removed = 0usize;
     for (_, stem, path) in committed.into_iter().skip(keep) {
         let lock_path = crate_dir.join(format!("{stem}.lock"));
-        if FileLock::is_held_by_other(&lock_path) {
+        if FileLock::is_held_by_other(&lock_path).unwrap_or(true) {
             continue;
         }
         if fs::remove_dir_all(&path).is_ok() {
@@ -583,8 +484,8 @@ fn write_fork_record(store: &CasStore, record: &SessionForkRecord) -> io::Result
         "files": files_json,
         "session_files": session_files_json,
     });
-    let bytes = serde_json::to_vec(&doc)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let bytes =
+        serde_json::to_vec(&doc).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let path = fork_index_dir(store, record.unit).join(format!("{}.json", record.id.0.to_hex()));
     write_atomic(&path, &bytes)
 }
@@ -621,8 +522,8 @@ fn parse_fork_record(bytes: &[u8]) -> Option<SessionForkRecord> {
 
     let mut files = BTreeMap::new();
     for item in doc["files"].as_array()? {
-        let root = Root::from_u8(item[0].as_u64()? as u8)?;
-        let rel = decode_hex(item[1].as_str()?)?;
+        let root = Root::from_u8(u8::try_from(item[0].as_u64()?).ok()?)?;
+        let rel = decode_hex(item[1].as_str()?).ok()?;
         let rp = RPath::new(root, rel).ok()?;
         let digest = Digest::from_hex(item[2].as_str()?).ok()?;
         files.insert(rp, digest);
@@ -643,39 +544,4 @@ fn parse_fork_record(bytes: &[u8]) -> Option<SessionForkRecord> {
         files,
         session_files,
     })
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    let mut i = 0;
-    while i < bytes.len() {
-        let hi = hex_nibble(bytes[i])?;
-        let lo = hex_nibble(bytes[i + 1])?;
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    Some(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
