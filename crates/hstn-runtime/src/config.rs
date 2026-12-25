@@ -131,11 +131,11 @@ pub(crate) fn resolve_home(
     std::path::absolute(PathBuf::from(base).join(".cache").join("hstn"))
 }
 
-pub fn resolve_rustc_driver(shim_exe: &Path) -> io::Result<PathBuf> {
-    select_rustc_driver(std::env::var_os(RUSTC_DRIVER_VAR), shim_exe)
+pub fn resolve_compiler_driver(shim_exe: &Path) -> io::Result<PathBuf> {
+    select_compiler_driver(std::env::var_os(RUSTC_DRIVER_VAR), shim_exe)
 }
 
-pub(crate) fn select_rustc_driver(
+pub(crate) fn select_compiler_driver(
     explicit: Option<OsString>,
     shim_exe: &Path,
 ) -> io::Result<PathBuf> {

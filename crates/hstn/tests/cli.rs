@@ -534,7 +534,16 @@ fn clippy_behind_hstn_flags_and_cargo_global_options_selects_the_shim() {
             .env("HSTN_RUSTC", fake_hstn_rustc(&home.join("tools")))
             .output()
             .unwrap();
-        assert!(out.status.success(), "{name}: {}", stderr_of(&out));
+        let stderr = stderr_of(&out);
+        if name == "checksum" {
+            assert!(
+                out.status.success() || stderr.contains("only accepted on the nightly channel"),
+                "{name}: {stderr}"
+            );
+            assert!(stderr.contains("checksum=on"), "{name}: {stderr}");
+        } else {
+            assert!(out.status.success(), "{name}: {stderr}");
+        }
         assert_eq!(
             shim_keys(&home).len(),
             usize::from(name != "plain"),

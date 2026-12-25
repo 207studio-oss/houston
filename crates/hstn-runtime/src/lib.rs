@@ -12,7 +12,7 @@ pub mod store;
 
 pub use config::{
     configured_cap_bytes, configured_min_free_disk_bytes, hstn_home, parse_byte_size,
-    resolve_rustc_driver,
+    resolve_compiler_driver,
 };
 pub use digest_cache::DigestCache;
 pub use leases::{LeaseGuard, LeaseTable, RssStore, live_host_budget};
@@ -1824,7 +1824,7 @@ mod tests {
     }
 
     #[test]
-    fn rustc_driver_resolves_the_override_then_the_sibling_and_requires_a_file() {
+    fn compiler_driver_resolves_the_override_then_the_sibling_and_requires_a_file() {
         let dir = temp_dir("driver-resolve");
         let bin = dir.join("bin");
         let elsewhere = dir.join("elsewhere");
@@ -1835,17 +1835,21 @@ mod tests {
         let sibling = bin.join(&driver_name);
         let custom = elsewhere.join("custom-driver");
 
-        let missing = config::select_rustc_driver(None, &shim).unwrap_err();
+        let missing = config::select_compiler_driver(None, &shim).unwrap_err();
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
 
         fs::write(&sibling, b"driver").unwrap();
-        assert_eq!(config::select_rustc_driver(None, &shim).unwrap(), sibling);
         assert_eq!(
-            config::select_rustc_driver(Some(OsString::new()), &shim).unwrap(),
+            config::select_compiler_driver(None, &shim).unwrap(),
+            sibling
+        );
+        assert_eq!(
+            config::select_compiler_driver(Some(OsString::new()), &shim).unwrap(),
             sibling
         );
 
-        let dangling = config::select_rustc_driver(Some(custom.clone().into()), &shim).unwrap_err();
+        let dangling =
+            config::select_compiler_driver(Some(custom.clone().into()), &shim).unwrap_err();
         assert_eq!(dangling.kind(), std::io::ErrorKind::NotFound);
         assert!(
             dangling.to_string().contains("HSTN_RUSTC_DRIVER"),
@@ -1854,7 +1858,7 @@ mod tests {
 
         fs::write(&custom, b"driver").unwrap();
         assert_eq!(
-            config::select_rustc_driver(Some(custom.clone().into()), &shim).unwrap(),
+            config::select_compiler_driver(Some(custom.clone().into()), &shim).unwrap(),
             custom
         );
 

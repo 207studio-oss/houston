@@ -9,7 +9,7 @@ use hstn_core::CanonicalHasher;
 use hstn_runtime::{
     BearerToken, CasServerConfig, CasStore, RemoteCas, RemoteConfig, RemoteEndpoint, RssStore,
     StoreUsage, configured_cap_bytes, configured_min_free_disk_bytes, hash_file_streaming,
-    hstn_home, live_host_budget, parse_byte_size, resolve_rustc_driver, serve_cas_blocking,
+    hstn_home, live_host_budget, parse_byte_size, resolve_compiler_driver, serve_cas_blocking,
 };
 use hstn_sys::{
     available_disk_bytes, host_profile, install_executable_alias, is_executable_file,
@@ -821,7 +821,7 @@ fn cmd_doctor(home: &Path) -> io::Result<()> {
                 tools.hstn_rustc.display(),
                 rustc_ver.as_deref().unwrap_or("unknown")
             );
-            match resolve_rustc_driver(&tools.hstn_rustc) {
+            match resolve_compiler_driver(&tools.hstn_rustc) {
                 Ok(driver) if is_runnable(&driver) => {
                     println!("  driver: {}", driver.display());
                 }
@@ -941,9 +941,9 @@ fn ensure_rustc_named_driver(home: &Path, hstn_rustc: &Path) -> io::Result<PathB
     Ok(shim)
 }
 
-fn exported_rustc_driver(hstn_rustc: &Path, relocated: bool) -> io::Result<Option<PathBuf>> {
+fn exported_compiler_driver(hstn_rustc: &Path, relocated: bool) -> io::Result<Option<PathBuf>> {
     (relocated || non_empty_env("HSTN_RUSTC_DRIVER").is_some())
-        .then(|| resolve_rustc_driver(hstn_rustc))
+        .then(|| resolve_compiler_driver(hstn_rustc))
         .transpose()
 }
 
@@ -965,8 +965,8 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<i32> {
     } else {
         tools.hstn_rustc.clone()
     };
-    let rustc_driver =
-        exported_rustc_driver(&tools.hstn_rustc, rustc_env_path != tools.hstn_rustc)?;
+    let compiler_driver =
+        exported_compiler_driver(&tools.hstn_rustc, rustc_env_path != tools.hstn_rustc)?;
 
     let (run_log_path, run_log_offset) = match &paths.run_log {
         Some(path) => (
@@ -993,7 +993,7 @@ fn cmd_cargo(home: &Path, args: &[OsString]) -> io::Result<i32> {
         .env("CARGO_BUILD_RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
         .env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "");
-    if let Some(driver) = &rustc_driver {
+    if let Some(driver) = &compiler_driver {
         cmd.env("HSTN_RUSTC_DRIVER", driver);
     }
     export(&mut cmd, "RUSTDOC", tools.rustdoc.as_deref());

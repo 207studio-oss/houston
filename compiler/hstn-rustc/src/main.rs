@@ -18,8 +18,8 @@ use hstn_runtime::{
     CasStore, DigestCache, FsOracle, LeaseTable, RemoteCas, RssStore, SingleflightOutcome,
     configured_cap_bytes, configured_min_free_disk_bytes, enter_singleflight_with_remote,
     find_updated_crate_dir, has_active_unit_lock, hstn_home, hydrate_best_fork_session_cached,
-    live_host_budget, prune_incremental_crate_dir, resolve_rustc_driver, snapshot_crate_dir_stamps,
-    snapshot_incremental_session_for_dir,
+    live_host_budget, prune_incremental_crate_dir, resolve_compiler_driver,
+    snapshot_crate_dir_stamps, snapshot_incremental_session_for_dir,
 };
 use hstn_sys::{
     available_disk_bytes, configure_driver_environment, file_stamp, install_new_inode_atomic,
@@ -169,7 +169,7 @@ fn driver_invocation(
     home: &Path,
     sysroot: &Path,
 ) -> io::Result<(Command, DriverArgsFile)> {
-    let driver = resolve_rustc_driver(&std::env::current_exe()?)?;
+    let driver = resolve_compiler_driver(&std::env::current_exe()?)?;
     let mut cmd = Command::new(driver);
     configure_driver_environment(&mut cmd, sysroot)?;
     let args_file = attach_driver_args_with_limit(
