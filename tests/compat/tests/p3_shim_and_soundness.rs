@@ -1,5 +1,4 @@
 use std::env::consts::EXE_SUFFIX;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::fs;
 use std::path::Path;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
