@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const DEFAULT_CAP_BYTES: u64 = 8 << 30;
+const DEFAULT_CAP_BYTES: u64 = 12 << 30;
 const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 1 << 30;
 const DEFAULT_MAX_UNIT_SESSIONS: usize = 3;
 const RUSTC_DRIVER_VAR: &str = "HSTN_RUSTC_DRIVER";

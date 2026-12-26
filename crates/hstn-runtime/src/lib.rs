@@ -2008,6 +2008,48 @@ mod tests {
     }
 
     #[test]
+    fn gc_evicts_newer_sessions_before_older_generations() {
+        let dir = temp_dir("gc-sessions-before-generations");
+        let store = CasStore::open(dir.join("store")).unwrap();
+        let unit = sample_unit("demo", TargetKind::Lib).unit_id();
+
+        let gen_blob = store.put_bytes(&vec![0x33; 24 * 1024]).unwrap();
+        let diag_blob = store.put_bytes(b"gen-diag").unwrap();
+        let generation = rlib_generation(sample_probe("exact_hit"), gen_blob, diag_blob);
+        store.publish_generation(&generation).unwrap();
+
+        thread::sleep(Duration::from_millis(30));
+
+        let sess_blob = Digest::hash_bytes(&[0x11; 32 * 1024]);
+        let inc = dir.join("inc");
+        commit_session(
+            &inc,
+            "demo-hash",
+            "s-0001-aaaa",
+            &[
+                ("dep-graph.bin", b"dg-new"),
+                ("query-cache.bin", b"qc-new"),
+                ("big.o", &[0x11; 32 * 1024]),
+            ],
+        );
+        let _sid =
+            snapshot_incremental_session_for_dir(&store, &inc, "demo", None, unit, BTreeMap::new())
+                .unwrap()
+                .unwrap();
+        assert!(store.has_blob(&sess_blob));
+
+        let cap = 36 * 1024;
+        let report = store.gc(cap).unwrap();
+        assert!(report.bytes_after <= cap);
+        assert_eq!(report.removed_sessions, 1);
+        assert_eq!(report.removed_generations, 0);
+        assert!(!store.has_blob(&sess_blob));
+        assert!(store.has_blob(&gen_blob));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn auto_gc_runs_only_above_the_cap_plus_a_quarter() {
         let dir = temp_dir("gc-threshold");
         let store = CasStore::open(dir.join("store")).unwrap();

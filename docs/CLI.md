@@ -94,7 +94,7 @@ Inspects host memory/pressure signals, checks whether local CAS exceeds `HSTN_CA
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `HSTN_HOME` | `~/.cache/hstn` | Root directory for local CAS, leases, digest cache (`stamps/`), and RSS telemetry. |
-| `HSTN_CAP` | `8G` | Default disk budget used by `hstn gc`, `hstn status`, and `hstn doctor`. |
+| `HSTN_CAP` | `12G` | Default disk budget used by `hstn gc`, `hstn status`, and `hstn doctor`. |
 | `HSTN_REMOTE_URL` | *(unset)* | Remote CAS endpoint (`http://host:port[/prefix]` or `file:///abs/path`). |
 | `HSTN_REMOTE_WRITE` | `0` | Set to `1` to upload newly compiled crates and portable `build.rs` outputs to Remote CAS. |
 | `HSTN_REMOTE_TOKEN` | *(unset)* | Bearer token sent to `hstn serve` or compatible HTTP Remote CAS servers. |

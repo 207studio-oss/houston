@@ -18,7 +18,7 @@ use hstn_sys::{
     memory_snapshot, path_to_os_bytes, unique_staging_path, wait_with_maxrss,
 };
 
-const USAGE: &str = "usage: hstn <status [--exact] | du [--exact] | gc [--cap SIZE] | doctor | verify | serve [--bind HOST:PORT] [--dir DIR] [--token TOK] | cargo [--no-reuse] [--virtual-ws] [--checksum-freshness] [--fast-linker] [--backend=llvm|cranelift] ARGS...>";
+const USAGE: &str = "usage: hstn <status [--exact] | du [--exact] | gc [--cap SIZE] | doctor | verify | serve [--bind HOST:PORT] [--dir DIR] [--token TOK] | cargo [--no-reuse] [--virtual-ws] [--checksum-freshness] [--fast-linker] [--backend=llvm|cranelift] ARGS... | --version>";
 const CARGO_USAGE: &str = "usage: hstn cargo [--no-reuse] [--virtual-ws] [--checksum-freshness] [--fast-linker] [--backend=llvm|cranelift] <cargo-args...>";
 const DEFAULT_BIND: &str = "127.0.0.1:7878";
 const VIRTUAL_WS_ROOT: &str = "/hstn-virtual-ws";
@@ -713,11 +713,19 @@ fn cmd_doctor(home: &Path) -> io::Result<()> {
         usage.generation_count,
         rss.entry_count()
     );
-    if usage.blob_bytes > cap {
+    let gc_threshold = cap.saturating_add(cap / 4);
+    if usage.blob_bytes > gc_threshold {
         println!(
             "  warning: store ({}) exceeds cap ({}); run `hstn gc` to reclaim space",
             human_bytes(usage.blob_bytes),
             human_bytes(cap)
+        );
+    } else if usage.blob_bytes > cap {
+        println!(
+            "  note: store ({}) is above cap ({}); auto-gc triggers above {} (or run `hstn gc`)",
+            human_bytes(usage.blob_bytes),
+            human_bytes(cap),
+            human_bytes(gc_threshold)
         );
     }
     if let Ok(free_disk) = available_disk_bytes(home) {
@@ -1057,6 +1065,7 @@ enum Invocation<'a> {
     Verify,
     Serve(ServeArgs),
     Cargo(&'a [OsString]),
+    Version,
 }
 
 impl<'a> Invocation<'a> {
@@ -1081,6 +1090,10 @@ impl<'a> Invocation<'a> {
                 std::env::var_os("HSTN_SERVE_TOKEN").as_deref(),
             )?),
             Some("cargo") => Self::Cargo(rest),
+            Some("--version" | "-V" | "version") => {
+                reject_arguments("--version", rest)?;
+                Self::Version
+            }
             _ => return Ok(None),
         }))
     }
@@ -1091,6 +1104,10 @@ fn run(args: &[OsString]) -> io::Result<i32> {
         eprintln!("{USAGE}");
         return Ok(2);
     };
+    if matches!(invocation, Invocation::Version) {
+        println!("houston (hstn) {}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
+    }
     let home = hstn_home()?;
     match invocation {
         Invocation::Status(args) => cmd_status(&home, &args).map(|()| 0),
@@ -1100,6 +1117,7 @@ fn run(args: &[OsString]) -> io::Result<i32> {
         Invocation::Verify => cmd_verify(&home),
         Invocation::Serve(args) => cmd_serve(&home, args).map(|()| 0),
         Invocation::Cargo(args) => cmd_cargo(&home, args),
+        Invocation::Version => unreachable!(),
     }
 }
 
@@ -1267,5 +1285,19 @@ mod tests {
             empty_env.to_string().contains("HSTN_SERVE_TOKEN"),
             "{empty_env}"
         );
+    }
+
+    #[test]
+    fn version_flag_parses_and_rejects_extra_args() {
+        for flag in ["--version", "-V", "version"] {
+            assert!(matches!(
+                Invocation::parse(&os(&[flag])).unwrap(),
+                Some(Invocation::Version)
+            ));
+        }
+        let err = Invocation::parse(&os(&["--version", "extra"]))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

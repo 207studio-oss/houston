@@ -101,7 +101,7 @@ cargo run --manifest-path tests/compat/Cargo.toml --release --bin hstn_bench -- 
 - uses: 207studio-oss/houston@v1
   with:
     cache-key: ci
-    cap: 4G
+    cap: 10G
 - run: hstn cargo test --workspace --locked
 ```
 

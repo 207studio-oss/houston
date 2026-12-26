@@ -13,7 +13,7 @@ inputs:
   cap:
     description: Local CAS size cap passed to HSTN_CAP (auto-GC keeps cache bounded)
     required: false
-    default: 4G
+    default: 10G
   max-sessions:
     description: Maximum rolling incremental sessions per compilation unit (HSTN_MAX_UNIT_SESSIONS)
     required: false

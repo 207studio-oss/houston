@@ -559,7 +559,7 @@ impl CasStore {
             });
         }
 
-        roots.sort_by_key(|r| (r.mtime, r.kind));
+        roots.sort_by_key(|r| (!matches!(r.kind, GcRootKind::Session(_)), r.mtime, r.kind));
 
         let mut refcounts: BTreeMap<Digest, usize> = BTreeMap::new();
         for r in &roots {
